@@ -1,7 +1,11 @@
 import { existsSync, unlinkSync, mkdirSync, renameSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync, backup } from "node:sqlite";
-import { Store, now } from "../../../packages/database/src/index.ts";
+import {
+  Store,
+  now,
+  SCHEMA_VERSION,
+} from "../../../packages/database/src/index.ts";
 // SQLite advisory locking is released by the OS on crash, including across container PID namespaces.
 export function acquireLock(
   database: string,
@@ -73,7 +77,12 @@ export async function restoreOffline(database: string, source: string) {
     const version = src
       .prepare("SELECT MAX(version) version FROM migrations")
       .get()?.version;
-    if (version !== 1) throw Error("Versione schema non compatibile");
+    if (
+      !Number.isInteger(version) ||
+      Number(version) < 1 ||
+      Number(version) > SCHEMA_VERSION
+    )
+      throw Error("Versione schema non compatibile");
     if (src.prepare("PRAGMA foreign_key_check").all().length)
       throw Error("Foreign key non valide");
     if (existsSync(database)) {
@@ -93,8 +102,13 @@ export async function restoreOffline(database: string, source: string) {
     for (const suffix of ["-wal", "-shm"])
       if (existsSync(database + suffix)) unlinkSync(database + suffix);
     renameSync(temp, database);
+    // Opening the store applies any migration newer than the backup.
     const result = new Store(database);
-    result.audit(null, "backup.restore", null, { schemaVersion: 1, at: now() });
+    result.audit(null, "backup.restore", null, {
+      backupSchemaVersion: Number(version),
+      schemaVersion: result.schemaVersion(),
+      at: now(),
+    });
     result.close();
   } finally {
     src?.close();

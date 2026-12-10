@@ -49,6 +49,7 @@ Le scadenze, le revoche e i permessi locali **non diventano vincoli del disposit
 1. Collega il repository `sgluca/fanvil-manager-react` a Coolify e crea una risorsa **Docker Compose** usando `compose.yaml`.
 2. Configura `ENCRYPTION_KEY` (64 caratteri hex), `SESSION_SECRET` (almeno 32 caratteri casuali) e `PUBLIC_ORIGIN=https://tuo-dominio`. Imposta il dominio del servizio `app` sulla porta interna **3000**, con HTTPS tramite proxy Coolify. Non aggiungere porte pubblicate sul nodo.
    Imposta le variabili applicative, inclusi `NODE_ENV`, `ENCRYPTION_KEY` e `SESSION_SECRET`, come **Runtime only**: disattiva **Available at Buildtime**. Nessuna variabile applicativa è necessaria per compilare il frontend. La fase Docker di build installa comunque esplicitamente le devDependencies con `npm ci --include=dev`, anche se Coolify passa `NODE_ENV=production`; vengono rimosse prima di creare l'immagine runtime. Compose può essere analizzato per la build senza segreti; l'applicazione rifiuta invece l'avvio se chiave, segreto sessione o origine HTTPS mancano o non sono validi.
+   `TRUST_PROXY` (vuoto per default) fa leggere l'IP reale del client da `X-Forwarded-For` solo quando la connessione arriva da loopback o da una rete privata, come il proxy Traefik di Coolify: così il limite di tentativi di login vale per singolo client e non blocca tutti gli utenti insieme. Usa `TRUST_PROXY=false` se il container è esposto senza proxy, oppure un elenco di IP/CIDR del proxy (ad esempio `10.0.1.5/32`) per restringere la fiducia.
 3. Lascia `FANVIL_READ_ENABLED=false`, `FANVIL_WRITE_ENABLED=false`, `DEMO_MODE=false` per la configurazione iniziale operativa. Per una demo separata usa `DEMO_MODE=true` con un volume distinto.
 4. Avvia il deploy. Il volume nominato `fanvil_data` persiste `/app/data`; non eliminarlo durante gli aggiornamenti. Il primo avvio applica migrazioni transazionali.
 5. Apri il terminale del container `app` in Coolify e crea l’amministratore con l’applicazione avviata:
@@ -81,7 +82,9 @@ La release non effettua discovery automatica né scansioni. Il client è configu
 
 ## Backup, ripristino e upgrade
 
-Il pulsante in Impostazioni scarica un backup SQLite consistente tramite API nativa di backup (schema versione 1 nell’header `X-Fanvil-Schema-Version` e nella tabella migrations). Conservare i backup protetti insieme a una copia separata della chiave: senza la **ENCRYPTION_KEY originale** i segreti non sono recuperabili.
+Il pulsante in Impostazioni scarica un backup SQLite consistente tramite API nativa di backup (versione dello schema nell’header `X-Fanvil-Schema-Version` e nella tabella migrations).
+
+Lo schema è versionato: all’avvio vengono applicate, ciascuna in una propria transazione, le migrazioni mancanti (attualmente versione 2, che aggiunge indici per eventi per persona, sessioni e diagnostica). Un database o un backup creato da una versione più recente dell’applicazione viene rifiutato invece di essere aperto; un backup di una versione precedente viene accettato dal ripristino e aggiornato automaticamente al primo avvio. Conservare i backup protetti insieme a una copia separata della chiave: senza la **ENCRYPTION_KEY originale** i segreti non sono recuperabili.
 
 CLI a servizio fermato (stessa immagine, volume e variabili):
 

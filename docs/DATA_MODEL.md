@@ -1,6 +1,6 @@
 # Modello dati e flussi
 
-SQLite in WAL, foreign key attive e migrazioni transazionali nella tabella `migrations`. Identità centrali UUID; identificatori remoti separati per dispositivo. Migrazione iniziale: `packages/database/src/index.ts`, costante `migration`.
+SQLite in WAL, foreign key attive e migrazioni versionate nella tabella `migrations`. Identità centrali UUID; identificatori remoti separati per dispositivo. Le migrazioni sono l’elenco ordinato `migrations` in `packages/database/src/index.ts` (la 1 è lo schema iniziale `migration`): ogni nuova modifica allo schema si aggiunge in coda, mai modificando una voce già rilasciata; ciascuna è applicata all’avvio in una transazione propria. Un database con versione superiore a quella nota viene rifiutato.
 
 - **Inventario**: devices, device_capabilities e relays. Modello e modalità fissati alla creazione. Firmware osservato distinto dal modello dichiarato; host e credenziali non esportati in audit.
 - **Identità e autorizzazioni**: people, credentials, access_groups, group_memberships, access_rules. Una regola ha persona oppure gruppo e un relay appartenente al dispositivo. Disattivare una persona non elimina le sue credenziali.

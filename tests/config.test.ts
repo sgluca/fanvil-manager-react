@@ -42,3 +42,18 @@ describe("Validazione runtime indipendente dalla build Compose", () => {
     expect(config).not.toHaveProperty("realWrite");
   });
 });
+describe("Proxy di Coolify", () => {
+  it("per default si fida solo di proxy in reti private o loopback", () => {
+    production();
+    expect(configFromEnv().trustProxy).toBe("loopback,linklocal,uniquelocal");
+  });
+  it("accetta false o un elenco esplicito e rifiuta valori non validi", () => {
+    production();
+    vi.stubEnv("TRUST_PROXY", "false");
+    expect(configFromEnv().trustProxy).toBe(false);
+    vi.stubEnv("TRUST_PROXY", " 10.0.1.0/24 , 127.0.0.1 ");
+    expect(configFromEnv().trustProxy).toBe("10.0.1.0/24,127.0.0.1");
+    vi.stubEnv("TRUST_PROXY", "10.0.0.0/8;rm");
+    expect(() => configFromEnv()).toThrow("TRUST_PROXY");
+  });
+});

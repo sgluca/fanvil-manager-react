@@ -1,4 +1,8 @@
-import Fastify, { type FastifyRequest, type FastifyReply } from "fastify";
+import Fastify, {
+  LogController,
+  type FastifyRequest,
+  type FastifyReply,
+} from "fastify";
 import cookie from "@fastify/cookie";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
@@ -90,7 +94,9 @@ export async function buildApp(config: Config, existingStore?: Store) {
         'res.headers["set-cookie"]',
       ],
     },
-    disableRequestLogging: true,
+    logController: new LogController({ disableRequestLogging: true }),
+    // Behind Coolify/Traefik: client IPs for rate limiting come from X-Forwarded-For.
+    trustProxy: config.trustProxy ?? false,
     bodyLimit: 65536,
   });
   app.decorateRequest("user", null);
@@ -1290,7 +1296,7 @@ export async function buildApp(config: Config, existingStore?: Store) {
             "content-disposition",
             'attachment; filename="fanvil-backup.sqlite"',
           )
-          .header("x-fanvil-schema-version", "1")
+          .header("x-fanvil-schema-version", String(s.schemaVersion()))
           .type("application/vnd.sqlite3")
           .send(await readFile(file));
       } finally {
@@ -1305,7 +1311,7 @@ export async function buildApp(config: Config, existingStore?: Store) {
     retentionDays: config.retentionDays,
     timezone: "Europe/Rome",
     role: req.user!.role,
-    backupSchemaVersion: 1,
+    backupSchemaVersion: s.schemaVersion(),
   }));
   await app.register(swaggerUi, { routePrefix: "/api/docs", staticCSP: true });
   if (config.webRoot && existsSync(config.webRoot)) {
@@ -1338,6 +1344,7 @@ export async function buildApp(config: Config, existingStore?: Store) {
         s.audit(null, "events.retention", null, { count: Number(count) });
     });
   };
+  purge();
   const timer = setInterval(purge, 3600000);
   timer.unref();
   // Automatic event collection from every approved real device (read-only).

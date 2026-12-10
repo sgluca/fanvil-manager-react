@@ -270,9 +270,11 @@ function App() {
   };
   const filtered = (items: Item[]) =>
     items.filter((r) =>
-      String(r.name ?? r.person_name ?? r.masked ?? "")
+      [r.name, r.person_name, r.masked, r.model, r.host, r.notes, r.kind]
+        .filter((v) => typeof v === "string")
+        .join(" ")
         .toLowerCase()
-        .includes(search.toLowerCase()),
+        .includes(search.trim().toLowerCase()),
     );
   const openForm = (
     title: string,
@@ -967,18 +969,31 @@ function App() {
                 <span>⌕</span>
                 <input
                   aria-label="Cerca"
-                  placeholder="Cerca per nome…"
+                  type="search"
+                  placeholder={
+                    page === "Dispositivi"
+                      ? "Cerca nome, modello o indirizzo…"
+                      : page === "Persone"
+                        ? "Cerca nome o note…"
+                        : "Cerca persona o valore mascherato…"
+                  }
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
               </label>
               <span className="muted">
-                {page === "Dispositivi"
-                  ? devices.length
-                  : page === "Persone"
-                    ? people.length
-                    : credentials.length}{" "}
-                elementi
+                {(() => {
+                  const all =
+                    page === "Dispositivi"
+                      ? devices
+                      : page === "Persone"
+                        ? people
+                        : credentials;
+                  const shown = filtered(all).length;
+                  return search.trim()
+                    ? `${shown} di ${all.length} elementi`
+                    : `${all.length} elementi`;
+                })()}
               </span>
             </div>
           )}

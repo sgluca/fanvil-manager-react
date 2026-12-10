@@ -35,7 +35,7 @@ try {
           arg + ".json",
           JSON.stringify(
             {
-              schemaVersion: 1,
+              schemaVersion: s.schemaVersion(),
               createdAt: new Date().toISOString(),
               requiresOriginalEncryptionKey: true,
             },

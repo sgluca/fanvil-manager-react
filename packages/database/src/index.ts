@@ -4,7 +4,6 @@ import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
 export type Row = Record<string, any>;
 export const migration = `
-CREATE TABLE IF NOT EXISTS migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,name TEXT NOT NULL,model TEXT NOT NULL,host TEXT NOT NULL,port INTEGER NOT NULL,protocol TEXT NOT NULL,mode TEXT NOT NULL,approved INTEGER NOT NULL DEFAULT 0,secret TEXT,firmware TEXT,last_contact TEXT,revision INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS device_capabilities(device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,key TEXT NOT NULL,state TEXT NOT NULL,reason TEXT NOT NULL,source TEXT NOT NULL,PRIMARY KEY(device_id,key));
 CREATE TABLE IF NOT EXISTS relays(id TEXT PRIMARY KEY,device_id TEXT NOT NULL REFERENCES devices(id) ON DELETE CASCADE,number INTEGER NOT NULL,name TEXT NOT NULL,physical_state TEXT NOT NULL DEFAULT 'unknown',UNIQUE(device_id,number));
@@ -33,6 +32,14 @@ CREATE INDEX IF NOT EXISTS events_device_time ON access_events(device_id,occurre
 CREATE INDEX IF NOT EXISTS sync_device_status ON sync_jobs(device_id,status);
 CREATE INDEX IF NOT EXISTS audit_time ON audit_logs(created_at);
 `;
+// Ordered, append-only schema migrations. Never edit an applied entry: add a new one.
+export const migrations: string[] = [
+  migration,
+  `CREATE INDEX IF NOT EXISTS events_person_time ON access_events(person_id,occurred_at);
+CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS diagnostics_device_time ON diagnostics(device_id,created_at);`,
+];
+export const SCHEMA_VERSION = migrations.length;
 export class Store {
   db: DatabaseSync;
   constructor(public path: string) {
@@ -42,10 +49,26 @@ export class Store {
     this.db.exec(
       "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;",
     );
-    this.transaction(() => {
-      this.db.exec(migration);
-      this.run("INSERT OR IGNORE INTO migrations VALUES(1,?)", now());
+    this.db.exec(
+      "CREATE TABLE IF NOT EXISTS migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);",
+    );
+    const current = this.schemaVersion();
+    if (current > SCHEMA_VERSION)
+      throw Error(
+        `Database con schema ${current}, più recente di questa versione (${SCHEMA_VERSION}): aggiornare l'applicazione`,
+      );
+    migrations.forEach((sql, index) => {
+      if (index + 1 <= current) return;
+      this.transaction(() => {
+        this.db.exec(sql);
+        this.run("INSERT INTO migrations VALUES(?,?)", index + 1, now());
+      });
     });
+  }
+  schemaVersion(): number {
+    return Number(
+      this.get("SELECT MAX(version) version FROM migrations")?.version ?? 0,
+    );
   }
   run(sql: string, ...args: any[]) {
     return this.db.prepare(sql).run(...args);
