@@ -18,7 +18,7 @@ A10 non è elencato per card_info/password_info/persons/device_log; queste capac
 - Autenticazione Digest non implementata; Basic è quella della collezione, il manuale è contraddittorio.
 - Revoche, scadenze, stato persona e permessi descrivono lo stato locale/desiderato; non promettono restrizioni sui citofoni. Finestre temporali disabilitate.
 - Stato fisico porta sempre sconosciuto; nessun comando è presentato come misura dello stato porta.
-- Export eventi della pagina filtrata, massimo 200 righe via parametro API limit. Audit UI mostra le ultime 100 righe; l’API è paginata.
+- Export eventi della pagina filtrata, massimo 200 righe via parametro API limit (export completo non ancora disponibile). Audit UI mostra le ultime 100 righe; l’API è paginata.
 - Nessun reset password via email, servizio cloud, multiistanza o rotazione automatica chiave.
 - Retention audit e backup separata da quella eventi; audit applicativo immutabile, non storage WORM.
 
@@ -45,3 +45,7 @@ Dopo la riconciliazione di un import viene creato (o aggiornato) un gruppo local
 ## Modifica degli accessi
 
 Gli accessi si gestiscono da un’unica schermata **Accessi** (da Persone, Credenziali o dalla tabella permessi) o **Ingressi e membri** (dal gruppo): si spuntano tutti gli ingressi e i gruppi (o i membri) e si salva una volta sola. Una nuova persona o un nuovo gruppo apre direttamente questa schermata. Le API `PUT /api/people/:id/access` e `PUT /api/groups/:id/access` sostituiscono in un’unica transazione i permessi diretti e le appartenenze. Restano stato desiderato locale: diventano effettivi sui citofoni solo con la sincronizzazione.
+
+## Riconciliazione e importazioni successive
+
+Solo l’importazione più recente di un dispositivo può essere riconciliata: una nuova lettura segna come «superata» quella ancora in attesa. Le voci nuove con lo stesso nome nella stessa riconciliazione (ad esempio carta e PIN) vengono assegnate a una sola persona; se il nome esiste già in anagrafica la voce è preimpostata su «Non importare» finché l’operatore non sceglie la persona. Le anteprime di sincronizzazione dei dispositivi reali sono informative (scritture disattivate) e non contano tra le sincronizzazioni da verificare.

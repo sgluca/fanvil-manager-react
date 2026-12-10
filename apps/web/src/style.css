@@ -1378,3 +1378,21 @@ dialog::backdrop {
   gap: 4px;
   margin-bottom: 10px;
 }
+.alert.pending-imports {
+  background: #fdf6e3;
+  color: #8a6a1f;
+  border: 1px solid #f0e2bb;
+}
+.alert.pending-imports button {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 10px;
+  border: 1px solid currentColor;
+  border-radius: 6px;
+}
+.search:focus-within {
+  outline: 2px solid #78ad9e;
+}
+.search input:focus {
+  outline: none;
+}

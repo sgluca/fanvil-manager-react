@@ -335,7 +335,8 @@ export async function buildApp(config: Config, existingStore?: Store) {
       .map((d) => publicDevice(s, d)),
     people: s.get("SELECT COUNT(*) count FROM people")!.count,
     pending: s.get(
-      "SELECT COUNT(*) count FROM sync_jobs WHERE status IN ('preview','conflict','failed')",
+      // Only demo jobs can be applied: real-device previews are informational.
+      "SELECT COUNT(*) count FROM sync_jobs j JOIN devices d ON d.id=j.device_id WHERE d.mode='demo' AND j.status IN ('preview','conflict','failed')",
     )!.count,
     events: s.all(
       "SELECT e.*,d.name device_name,r.name relay_name,p.name person_name FROM access_events e JOIN devices d ON e.device_id=d.id LEFT JOIN relays r ON r.id=e.relay_id LEFT JOIN people p ON p.id=e.person_id ORDER BY e.occurred_at DESC LIMIT 8",
@@ -420,6 +421,7 @@ export async function buildApp(config: Config, existingStore?: Store) {
       admin(req);
       const key = getId(req);
       required(s, "devices", key);
+      let removed = { rules: 0, events: 0 };
       s.transaction(() => {
         // The generated "access observed" group is derived from this device: it goes with it.
         const g = s.get(
@@ -430,10 +432,19 @@ export async function buildApp(config: Config, existingStore?: Store) {
           s.run("DELETE FROM access_rules WHERE group_id=?", g.group_id);
           s.run("DELETE FROM access_groups WHERE id=?", g.group_id);
         }
+        // Permissions on a removed device have no meaning: they go too (counted in audit).
+        const rules = Number(
+          s.run("DELETE FROM access_rules WHERE device_id=?", key).changes,
+        );
+        const events = Number(
+          s.get("SELECT COUNT(*) n FROM access_events WHERE device_id=?", key)!
+            .n,
+        );
         s.run("DELETE FROM devices WHERE id=?", key);
-        audit(req, "device.delete.local", key);
+        audit(req, "device.delete.local", key, { rules, events });
+        removed = { rules, events };
       });
-      return { ok: true };
+      return { ok: true, ...removed };
     },
   );
   route("PATCH", "/api/relays/:id", "Nome logico relay", relaySchema, (req) => {
@@ -1261,7 +1272,18 @@ export async function buildApp(config: Config, existingStore?: Store) {
           passwordHash,
           key,
         );
-        s.run("DELETE FROM sessions WHERE user_id=?", key);
+        // Sign the user out only when access actually changed; an admin editing
+        // themselves keeps the current session and loses the others.
+        const changed =
+          !!v.password ||
+          (v.role !== undefined && v.role !== u.role) ||
+          (v.active !== undefined && v.active !== !!u.active);
+        if (changed)
+          s.run(
+            "DELETE FROM sessions WHERE user_id=? AND token_hash<>?",
+            key,
+            key === req.user!.id ? (req.sessionHash ?? "") : "",
+          );
         audit(req, "user.update", key, {
           role: v.role ?? u.role,
           active: v.active ?? !!u.active,

@@ -448,6 +448,11 @@ export async function stage(
   }
   const batchId = randomUUID();
   s.transaction(() => {
+    // Only the newest read of a device can be reconciled: older pending batches are stale.
+    s.run(
+      "UPDATE staging_batches SET status='superseded' WHERE device_id=? AND status='pending'",
+      deviceId,
+    );
     s.run(
       "INSERT INTO staging_batches VALUES(?,?,?,?)",
       batchId,
@@ -524,8 +529,16 @@ export function reconcile(
       ...batchView(s, batchId),
       result: { people: 0, credentials: 0, skipped: 0 },
     };
+  if (b.status === "superseded")
+    fail(
+      "Importazione superata da una lettura più recente dello stesso dispositivo: riconciliare quella",
+      409,
+    );
   const deviceMode = required(s, "devices", b.device_id).mode;
   const result = { people: 0, credentials: 0, skipped: 0 };
+  // People created by this reconciliation, by name: a card and a PIN (or two cards) of the
+  // same new person become one person instead of failing on the second item.
+  const createdByName = new Map<string, string>();
   s.transaction(() => {
     for (const i of s.all(
       "SELECT * FROM staging_items WHERE batch_id=?",
@@ -563,7 +576,11 @@ export function reconcile(
           "voce già riconciliata con un'altra persona: selezionare quella o saltare la voce",
           409,
         );
-      let personId = imported?.person_id ?? credential?.person_id ?? requested;
+      let personId =
+        imported?.person_id ??
+        credential?.person_id ??
+        requested ??
+        createdByName.get(i.name);
       if (!personId) {
         if (s.get("SELECT id FROM people WHERE name=?", i.name))
           fail(
@@ -571,6 +588,7 @@ export function reconcile(
             409,
           );
         personId = randomUUID();
+        createdByName.set(i.name, personId);
         result.people++;
         s.run(
           "INSERT INTO people VALUES(?,?,?,?,?,?)",
