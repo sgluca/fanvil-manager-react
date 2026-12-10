@@ -7,6 +7,8 @@ export type Config = {
   origin: string;
   demo: boolean;
   realRead: boolean;
+  // Additive card/PIN writes; only with real reads (needed to verify each write).
+  realWrite?: boolean;
   cidrs: string[];
   timeoutMs: number;
   retentionDays: number;
@@ -64,6 +66,9 @@ export function configFromEnv(): Config {
     origin,
     demo: process.env.DEMO_MODE === "true",
     realRead: process.env.FANVIL_READ_ENABLED === "true",
+    realWrite:
+      process.env.FANVIL_READ_ENABLED === "true" &&
+      process.env.FANVIL_WRITE_ENABLED === "true",
     cidrs: (process.env.FANVIL_ALLOWED_CIDRS ?? "")
       .split(",")
       .map((value) => value.trim())

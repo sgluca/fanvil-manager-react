@@ -39,7 +39,15 @@ describe("Validazione runtime indipendente dalla build Compose", () => {
     const config = configFromEnv();
     expect(config.production).toBe(true);
     expect(config.realRead).toBe(false);
-    expect(config).not.toHaveProperty("realWrite");
+    expect(config.realWrite).toBe(false);
+  });
+  it("abilita le scritture solo insieme alle letture reali", () => {
+    production();
+    vi.stubEnv("FANVIL_WRITE_ENABLED", "true");
+    vi.stubEnv("FANVIL_READ_ENABLED", "true");
+    expect(configFromEnv().realWrite).toBe(true);
+    vi.stubEnv("FANVIL_WRITE_ENABLED", "false");
+    expect(configFromEnv().realWrite).toBe(false);
   });
 });
 describe("Proxy di Coolify", () => {

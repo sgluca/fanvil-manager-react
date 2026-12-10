@@ -59,6 +59,13 @@ const server = createServer(async (req: IncomingMessage, res) => {
     setTimeout(() => res.end("{}"), 1500).unref();
     return;
   }
+  if (req.url === "/api/card_info" || req.url === "/api/password_info") {
+    res.setHeader("content-type", "application/json");
+    res.end(
+      JSON.stringify({ code: behavior === "write-reject" ? "400" : "200" }),
+    );
+    return;
+  }
   // Model the observed firmware distinction: request has a space, response an underscore.
   if (
     req.url === "/api/device_info" &&
@@ -192,5 +199,42 @@ describe("Trasporto su server locale, nessun dispositivo reale", () => {
     await expect(client.read(target, "reboot" as any)).rejects.toThrow(
       "approvati",
     );
+  });
+  it("scrittura: invia solo l'aggiunta documentata e richiede il codice applicativo 200", async () => {
+    const writer = new FanvilHttpClient({
+      enabled: true,
+      writeEnabled: true,
+      cidrs: [target.host + "/32"],
+      timeoutMs: 2000,
+    });
+    const op = {
+      kind: "cardAdd" as const,
+      name: "Sintetico",
+      cardNumber: "0000000042",
+      relay: "1" as const,
+    };
+    behavior = "write-ok";
+    received = [];
+    await writer.write({ ...target, writeApproved: true }, op);
+    expect(received[0]).toMatchObject({
+      url: "/api/card_info",
+      method: "POST",
+    });
+    expect(JSON.parse(received[0].body)).toEqual({
+      type: { cmd: "add" },
+      card: [
+        {
+          name: "Sintetico",
+          cardNumber: "0000000042",
+          relay: "1",
+          status: "enable",
+        },
+      ],
+    });
+    behavior = "write-reject";
+    await expect(
+      writer.write({ ...target, writeApproved: true }, op),
+    ).rejects.toMatchObject({ code: "FANVIL_WRITE_REJECTED" });
+    behavior = "ok";
   });
 });

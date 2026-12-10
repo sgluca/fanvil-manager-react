@@ -12,7 +12,7 @@ A10 non è elencato per card_info/password_info/persons/device_log; queste capac
 
 ## Intenzionalmente bloccato o limitato
 
-- Nessuna scrittura hardware, apertura porta, reboot, reset, modifica ora, import remoto o sincronizzazione automatica.
+- Scrittura hardware limitata all’aggiunta di carte e PIN (manuale 0.8.7, non verificata sul firmware installato), solo con `FANVIL_WRITE_ENABLED=true`, dispositivo approvato per le scritture, admin e conferma esplicita; ogni aggiunta è verificata rileggendo il dispositivo. Nessuna cancellazione o modifica di credenziali, apertura porta, reboot, reset, modifica ora, import remoto o sincronizzazione automatica: le rimozioni vanno fatte a mano sul citofono.
 - Import (carte, PIN) ed eventi reali sono in sola lettura, solo admin e solo dispositivi approvati; i parser seguono il manuale e **non** sono verificati sul firmware: una risposta non conforme interrompe l’operazione senza importare nulla. Il numero carta non è mai esposto: l’identificativo remoto è un’impronta HMAC (cambiare `ENCRYPTION_KEY` rompe il collegamento con importazioni precedenti). Un PIN senza refid e senza valore non ha identità e viene ignorato; il conteggio è nel riepilogo.
 - Letture complete a finestre da 100 (max 50 pagine); se il firmware ignora l’indice o si supera il limite la lettura è marcata incompleta. Inspector: una sola finestra. Persone e userlist: solo diagnostica strutturale, nessun import.
 - Autenticazione Digest non implementata; Basic è quella della collezione, il manuale è contraddittorio.
@@ -48,4 +48,4 @@ Gli accessi si gestiscono da un’unica schermata **Accessi** (da Persone, Crede
 
 ## Riconciliazione e importazioni successive
 
-Solo l’importazione più recente di un dispositivo può essere riconciliata: una nuova lettura segna come «superata» quella ancora in attesa. Le voci nuove con lo stesso nome nella stessa riconciliazione (ad esempio carta e PIN) vengono assegnate a una sola persona; se il nome esiste già in anagrafica la voce è preimpostata su «Non importare» finché l’operatore non sceglie la persona. Le anteprime di sincronizzazione dei dispositivi reali sono informative (scritture disattivate) e non contano tra le sincronizzazioni da verificare.
+Solo l’importazione più recente di un dispositivo può essere riconciliata: una nuova lettura segna come «superata» quella ancora in attesa. Le voci nuove con lo stesso nome nella stessa riconciliazione (ad esempio carta e PIN) vengono assegnate a una sola persona; se il nome esiste già in anagrafica la voce è preimpostata su «Non importare» finché l’operatore non sceglie la persona. Le anteprime di sincronizzazione dei dispositivi reali contano tra le sincronizzazioni da verificare solo se le scritture sono abilitate e il dispositivo è approvato. Le credenziali già osservate sul dispositivo (importate o scritte e verificate) non vengono riproposte.

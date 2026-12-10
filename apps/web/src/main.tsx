@@ -396,6 +396,18 @@ function App() {
                 type: "checkbox",
                 value: !!d?.approved,
               },
+              ...(d?.mode === "real" && d.model !== "A10"
+                ? [
+                    {
+                      key: "writeApproved",
+                      label:
+                        "Approva scritture: aggiunta di carte e PIN (mai cancellazioni)",
+                      type: "checkbox",
+                      value: !!d.writeApproved,
+                      hint: "Richiede l’approvazione letture e FANVIL_WRITE_ENABLED=true. Si annulla se cambiano indirizzo, porta o protocollo.",
+                    },
+                  ]
+                : []),
               {
                 key: "username",
                 label: "Utente API",
@@ -659,7 +671,12 @@ function App() {
           <div className="safety">
             <span>◈</span>
             <div>
-              Controllo nella tua rete<small>Scritture hardware bloccate</small>
+              Controllo nella tua rete
+              <small>
+                {session.realWrite
+                  ? "Scritture: solo aggiunte verificate"
+                  : "Scritture hardware bloccate"}
+              </small>
             </div>
           </div>
           <div className="profile">
@@ -1071,6 +1088,18 @@ function App() {
                             ? "Approvato; soggetto alla configurazione LAN"
                             : "Non approvato"}
                         </dd>
+                        {d.mode === "real" && (
+                          <>
+                            <dt>Scritture</dt>
+                            <dd>
+                              {d.writeApproved
+                                ? session.realWrite
+                                  ? "Approvate: solo aggiunta carte e PIN"
+                                  : "Approvate, ma disabilitate nel server"
+                                : "Non approvate"}
+                            </dd>
+                          </>
+                        )}
                       </dl>
                       <h3>Relay</h3>
                       {d.relays.map((r: Item) => (
@@ -2034,9 +2063,11 @@ function App() {
               <div className="info-strip compact">
                 <Icon index={6} />
                 <p>
-                  L’anteprima non modifica i dispositivi. L’applicazione è
-                  disponibile esclusivamente nella demo e preserva le
-                  credenziali sconosciute.
+                  L’anteprima non modifica i dispositivi. Nella demo
+                  l’applicazione simula aggiunte e rimozioni. Sui citofoni
+                  reali, se abilitato, «Scrivi sul citofono» aggiunge soltanto
+                  carte e PIN e li verifica rileggendo il dispositivo: nulla
+                  viene cancellato e le credenziali sconosciute restano intatte.
                 </p>
               </div>
               {(data.imports ?? []).some(
@@ -2103,7 +2134,15 @@ function App() {
                             : "neutral"
                       }
                     >
-                      {job.status}
+                      {(
+                        {
+                          preview: "Anteprima",
+                          applying: "In corso",
+                          applied: "Applicata",
+                          failed: "Da completare",
+                          conflict: "Superata: rigenerare",
+                        } as Record<string, string>
+                      )[job.status] ?? job.status}
                     </Badge>
                   </div>
                   {job.error && <p className="error-text">{job.error}</p>}
@@ -2114,7 +2153,9 @@ function App() {
                           tone={op.action === "remove" ? "amber" : "green"}
                         >
                           {op.action === "remove"
-                            ? "Rimozione esplicita"
+                            ? op.status === "manual"
+                              ? "Da rimuovere a mano sul citofono"
+                              : "Rimozione esplicita"
                             : "Aggiunta / aggiornamento"}
                         </Badge>
                         <span>
@@ -2124,7 +2165,18 @@ function App() {
                           {credentials.find((c) => c.id === op.credential_id)
                             ?.masked ?? "Valore protetto"}
                         </span>
-                        <small>{op.status}</small>
+                        <small>
+                          {(
+                            {
+                              pending: "da applicare",
+                              sent: "inviata",
+                              verified: "verificata sul dispositivo",
+                              unverified: "inviata, non trovata in rilettura",
+                              failed: "rifiutata o non inviata",
+                              manual: "non eseguita dalla console",
+                            } as Record<string, string>
+                          )[op.status] ?? op.status}
+                        </small>
                       </li>
                     ))}
                   </ul>
@@ -2133,6 +2185,52 @@ function App() {
                       Nessuna differenza applicabile rilevata.
                     </p>
                   )}
+                  {(() => {
+                    const dev = devices.find((x) => x.id === job.device_id);
+                    const upserts = job.operations.filter(
+                      (op: Item) =>
+                        op.action === "upsert" &&
+                        ["pending", "failed"].includes(op.status),
+                    ).length;
+                    return (
+                      admin &&
+                      dev?.mode === "real" &&
+                      session.realWrite &&
+                      dev.writeApproved &&
+                      ["preview", "failed"].includes(job.status) &&
+                      upserts > 0 && (
+                        <button
+                          className="primary"
+                          disabled={busy}
+                          onClick={() =>
+                            confirm(
+                              "Scrivi sul citofono " + dev.name,
+                              "Verranno AGGIUNTE " +
+                                upserts +
+                                " credenziali sul citofono reale, una alla volta, poi il dispositivo viene riletto per verificarle. Nulla viene cancellato o modificato: le rimozioni restano da fare a mano. Il comando di aggiunta segue il manuale 0.8.7 ma non è ancora verificato su questo firmware: alla prima volta prova con una sola credenziale di test.",
+                              async () => {
+                                const r = await api(
+                                  "/sync/" + job.id + "/apply",
+                                  "POST",
+                                  { confirm: true },
+                                );
+                                return {
+                                  notice:
+                                    r.status === "applied"
+                                      ? "Scrittura completata e verificata sul citofono" +
+                                        (r.error ? ": " + r.error : "")
+                                      : "ATTENZIONE, scrittura non completata: " +
+                                        (r.error ?? "vedi le operazioni"),
+                                };
+                              },
+                            )
+                          }
+                        >
+                          Scrivi sul citofono
+                        </button>
+                      )
+                    );
+                  })()}
                   {write &&
                     ["preview", "failed"].includes(job.status) &&
                     devices.find((x) => x.id === job.device_id)?.mode ===
@@ -2310,7 +2408,13 @@ function App() {
                     </dd>
                     <dt>Scritture reali</dt>
                     <dd>
-                      <Badge tone="amber">Bloccate</Badge>
+                      {data.settings?.realWrite ? (
+                        <Badge tone="green">
+                          Solo aggiunta carte e PIN, con dispositivo approvato
+                        </Badge>
+                      ) : (
+                        <Badge tone="amber">Bloccate</Badge>
+                      )}
                     </dd>
                   </dl>
                   <p>
@@ -2554,7 +2658,7 @@ function App() {
                 if (
                   await act(
                     () => api(path, "PUT", body),
-                    "Accessi salvati nel database locale. Sui citofoni reali le scritture sono disattivate: restano stato desiderato finché la sincronizzazione non sarà abilitata.",
+                    "Accessi salvati nel database locale. Per portarli su un citofono reale: Sincronizzazioni → Nuova anteprima → Scrivi sul citofono (solo aggiunte, se le scritture sono abilitate).",
                   )
                 )
                   setAccessEdit(null);

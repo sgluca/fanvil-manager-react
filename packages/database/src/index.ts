@@ -38,6 +38,8 @@ export const migrations: string[] = [
   `CREATE INDEX IF NOT EXISTS events_person_time ON access_events(person_id,occurred_at);
 CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions(expires_at);
 CREATE INDEX IF NOT EXISTS diagnostics_device_time ON diagnostics(device_id,created_at);`,
+  // Separate approval for (additive) writes, never implied by the read approval.
+  `ALTER TABLE devices ADD COLUMN write_approved INTEGER NOT NULL DEFAULT 0;`,
 ];
 export const SCHEMA_VERSION = migrations.length;
 export class Store {

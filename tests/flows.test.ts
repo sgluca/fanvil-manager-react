@@ -179,6 +179,40 @@ describe("Flussi operativi", () => {
     ).toBe(200);
     expect((await call("GET", "/auth/me")).statusCode).toBe(200);
   });
+  it("approvazione scritture: solo con letture approvate, annullata se cambia indirizzo; apply bloccato senza FANVIL_WRITE_ENABLED", async () => {
+    const created = await call("POST", "/devices", {
+      name: "Citofono scrittura",
+      model: "i60K",
+      host: "192.168.1.20",
+      port: 80,
+      protocol: "http",
+      mode: "real",
+      approved: false,
+    });
+    expect(created.statusCode).toBe(201);
+    const id = created.json().id;
+    expect(created.json().writeApproved).toBe(false);
+    // Without read approval write approval is not granted.
+    let r = await call("PATCH", "/devices/" + id, { writeApproved: true });
+    expect(r.json().writeApproved).toBe(false);
+    r = await call("PATCH", "/devices/" + id, {
+      approved: true,
+      writeApproved: true,
+    });
+    expect(r.json().writeApproved).toBe(true);
+    r = await call("PATCH", "/devices/" + id, { host: "192.168.1.21" });
+    expect(r.json().writeApproved).toBe(false);
+    await call("PATCH", "/devices/" + id, { writeApproved: true });
+    const job = await call("POST", "/devices/" + id + "/sync/preview", {
+      confirm: true,
+    });
+    expect(job.statusCode).toBe(200);
+    const apply = await call("POST", "/sync/" + job.json().id + "/apply", {
+      confirm: true,
+    });
+    expect(apply.statusCode).toBe(409);
+    expect(apply.json().error).toContain("FANVIL_WRITE_ENABLED");
+  });
   it("il conteggio sync da verificare ignora le anteprime dei dispositivi reali", async () => {
     const real = randomUUID();
     s.run(
