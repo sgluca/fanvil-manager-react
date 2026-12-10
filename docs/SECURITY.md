@@ -2,7 +2,7 @@
 
 ## Confini
 
-Nessuna chiamata hardware durante sviluppo o test. Nessun endpoint proxy, scansione di rete, reboot, reset o scrittura Fanvil nel trasporto disponibile. `FANVIL_WRITE_ENABLED` non aggira il blocco: questa release non contiene adapter di scrittura hardware abilitabili. I serializzatori puri conformi al manuale non hanno trasporto associato.
+Nessuna chiamata hardware durante sviluppo o test. Nessun endpoint proxy, scansione di rete, reboot, reset o scrittura Fanvil nel trasporto disponibile. Le uniche scritture inviabili sono l’aggiunta di carta (`/api/card_info`) e PIN (`/api/password_info`) con `cmd: add`, da una whitelist chiusa nel client: nessun delete, edit, import, reboot, relay o ora. Richiedono `FANVIL_WRITE_ENABLED=true` insieme a `FANVIL_READ_ENABLED=true`, approvazione scritture del singolo dispositivo (separata da quella letture, annullata al cambio di destinazione), ruolo admin e conferma; passano per gli stessi controlli LAN/DNS/redirect delle letture. Diagnostica e audit registrano esito e codici, mai numeri di carta o PIN.
 
 Basic Auth è la modalità del client confermata dallo ZIP. Il manuale 0.8.7 è contraddittorio su Basic/Digest; firmware Digest-only richiede implementazione successiva. HTTP non cifra credenziali o payload, HTTPS verifica certificati. Usare VLAN/ACL e HTTPS sul proxy Coolify.
 

@@ -2,7 +2,7 @@
 
 Console self-hosted in italiano per inventario Fanvil, persone, credenziali, gruppi, permessi desiderati, eventi e sincronizzazione simulata. React + Vite + TypeScript, Fastify e SQLite, unico container non-root per Coolify. Nessuna dipendenza da servizi cloud a runtime.
 
-**Non è stata eseguita alcuna chiamata ai citofoni reali.** Le scritture reali sono bloccate nel backend. I mock sono funzionanti e persistenti, non semplici schermate statiche.
+**Non è stata eseguita alcuna chiamata ai citofoni reali.** Le scritture reali sono disattivate per default; se abilitate permettono soltanto di **aggiungere** carte e PIN, con verifica per rilettura, mai di cancellare o modificare. I mock sono funzionanti e persistenti, non semplici schermate statiche.
 
 ## Avvio locale
 
@@ -49,6 +49,7 @@ Le scadenze, le revoche e i permessi locali **non diventano vincoli del disposit
 1. Collega il repository `sgluca/fanvil-manager-react` a Coolify e crea una risorsa **Docker Compose** usando `compose.yaml`.
 2. Configura `ENCRYPTION_KEY` (64 caratteri hex), `SESSION_SECRET` (almeno 32 caratteri casuali) e `PUBLIC_ORIGIN=https://tuo-dominio`. Imposta il dominio del servizio `app` sulla porta interna **3000**, con HTTPS tramite proxy Coolify. Non aggiungere porte pubblicate sul nodo.
    Imposta le variabili applicative, inclusi `NODE_ENV`, `ENCRYPTION_KEY` e `SESSION_SECRET`, come **Runtime only**: disattiva **Available at Buildtime**. Nessuna variabile applicativa è necessaria per compilare il frontend. La fase Docker di build installa comunque esplicitamente le devDependencies con `npm ci --include=dev`, anche se Coolify passa `NODE_ENV=production`; vengono rimosse prima di creare l'immagine runtime. Compose può essere analizzato per la build senza segreti; l'applicazione rifiuta invece l'avvio se chiave, segreto sessione o origine HTTPS mancano o non sono validi.
+   `TRUST_PROXY` (vuoto per default) fa leggere l'IP reale del client da `X-Forwarded-For` solo quando la connessione arriva da loopback o da una rete privata, come il proxy Traefik di Coolify: così il limite di tentativi di login vale per singolo client e non blocca tutti gli utenti insieme. Usa `TRUST_PROXY=false` se il container è esposto senza proxy, oppure un elenco di IP/CIDR del proxy (ad esempio `10.0.1.5/32`) per restringere la fiducia.
 3. Lascia `FANVIL_READ_ENABLED=false`, `FANVIL_WRITE_ENABLED=false`, `DEMO_MODE=false` per la configurazione iniziale operativa. Per una demo separata usa `DEMO_MODE=true` con un volume distinto.
 4. Avvia il deploy. Il volume nominato `fanvil_data` persiste `/app/data`; non eliminarlo durante gli aggiornamenti. Il primo avvio applica migrazioni transazionali.
 5. Apri il terminale del container `app` in Coolify e crea l’amministratore con l’applicazione avviata:
@@ -76,12 +77,25 @@ La release non effettua discovery automatica né scansioni. Il client è configu
 - Nel portale, come admin: **Dispositivi → Modifica → Approva dispositivo per letture nella LAN autorizzata**, poi salva. Dopo modifiche alle variabili Coolify fare Redeploy; riprovare **Test connessione / Inspector**.
 - `FANVIL_TIMEOUT_MS` (100–60000, default 5000); massimo due richieste concorrenti e 1 MiB per risposta. L’Inspector legge una sola finestra 1–100; **Importa** ed **Acquisisci eventi** leggono invece tutte le finestre da 100 elementi, in sequenza, fino a pagina breve, totale dichiarato o massimo 50 pagine. Se il firmware ripete la stessa pagina o si raggiunge il limite, la UI segnala la lettura come possibile incompleta.
 - Con un dispositivo reale approvato (solo admin), **Importa** legge carte e PIN in staging e **Acquisisci eventi** salva il log aperture (reimport e riacquisizione senza duplicati). Le persone (`/api/persons`) restano diagnostica strutturale: manca uno schema di risposta verificato. Nulla viene scritto sul citofono.
+
+### Scritture reali (solo aggiunta carte e PIN)
+
+Disattivate per default. Per attivarle servono tre consensi distinti:
+
+1. `FANVIL_READ_ENABLED=true` e `FANVIL_WRITE_ENABLED=true` nelle variabili Coolify, poi Redeploy (le letture servono a verificare ogni scrittura).
+2. Come admin: **Dispositivi → Modifica → Approva scritture** sul singolo citofono (richiede l’approvazione letture; si annulla se cambiano indirizzo, porta o protocollo; A10 escluso).
+3. **Sincronizzazioni → Nuova anteprima** sul dispositivo, controllo delle operazioni, poi **Scrivi sul citofono** con conferma.
+
+Vengono aggiunte, una alla volta, le credenziali leggibili di persone attive con un permesso sul dispositivo che non risultano già presenti (importate o scritte in precedenza), con `card_info`/`password_info` `cmd: add` come nel manuale 0.8.7 e relay `1`, `2` o `all` secondo i permessi. Dopo l’invio il dispositivo viene riletto per intero (anche dall’elenco utenti CSV): ogni operazione risulta **verificata**, **rifiutata** (codice applicativo diverso da 200) o **inviata ma non trovata**; quest’ultima non viene reinviata in automatico. Revoche, scadenze e persone disattivate compaiono come «da rimuovere a mano sul citofono»: **la console non invia mai comandi di cancellazione**, perché lo schema di delete non è documentato in modo affidabile. Il comando di aggiunta non è ancora stato provato sul firmware installato: la prima volta crea una persona di prova con una sola tessera di test, applica, e controlla il risultato anche dall’interfaccia web del citofono. Una scrittura verificata marca la capacità «Scrittura credenziali» come verificata per quel dispositivo.
+
 - Autenticazione **Basic** confermata dalla collezione; il manuale menziona anche Digest. Digest non è implementata: una risposta 401 richiede diagnosi e non provoca fallback automatici.
 - TLS verificato per HTTPS. Se il dispositivo usa solo HTTP, Basic e payload attraversano la LAN in chiaro: segmentare la rete e limitarne l’accesso.
 
 ## Backup, ripristino e upgrade
 
-Il pulsante in Impostazioni scarica un backup SQLite consistente tramite API nativa di backup (schema versione 1 nell’header `X-Fanvil-Schema-Version` e nella tabella migrations). Conservare i backup protetti insieme a una copia separata della chiave: senza la **ENCRYPTION_KEY originale** i segreti non sono recuperabili.
+Il pulsante in Impostazioni scarica un backup SQLite consistente tramite API nativa di backup (versione dello schema nell’header `X-Fanvil-Schema-Version` e nella tabella migrations).
+
+Lo schema è versionato: all’avvio vengono applicate, ciascuna in una propria transazione, le migrazioni mancanti (attualmente versione 3: la 2 aggiunge indici per eventi per persona, sessioni e diagnostica, la 3 l’approvazione scritture per dispositivo). Un database o un backup creato da una versione più recente dell’applicazione viene rifiutato invece di essere aperto; un backup di una versione precedente viene accettato dal ripristino e aggiornato automaticamente al primo avvio. Conservare i backup protetti insieme a una copia separata della chiave: senza la **ENCRYPTION_KEY originale** i segreti non sono recuperabili.
 
 CLI a servizio fermato (stessa immagine, volume e variabili):
 

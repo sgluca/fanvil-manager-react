@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { createRoot } from "react-dom/client";
 import "./style.css";
+import { romeLocalToIso, isoToRomeLocal } from "./time.ts";
 type Item = Record<string, any>;
 type Field = {
   key: string;
@@ -107,6 +108,17 @@ function App() {
     to: "",
     page: 1,
   });
+  // Back to the login screen with nothing from the previous session left open.
+  const signOut = useCallback((message = "") => {
+    setSession(null);
+    setData({});
+    setModal(null);
+    setDetail(null);
+    setAccessEdit(null);
+    setNotice("");
+    setBusy(false);
+    setError(message);
+  }, []);
   const api = useCallback(
     async (path: string, method = "GET", body?: unknown) => {
       const res = await fetch("/api" + path, {
@@ -124,12 +136,13 @@ function App() {
         } catch {
           /* no body */
         }
-        if (res.status === 401) setSession(null);
+        if (res.status === 401)
+          signOut("Sessione scaduta: accedi di nuovo per continuare.");
         throw Error(message);
       }
       return res.json();
     },
-    [session?.csrf],
+    [session?.csrf, signOut],
   );
   useEffect(() => {
     fetch("/api/auth/me")
@@ -139,13 +152,21 @@ function App() {
       .catch(() => setError("Connessione al server non disponibile"))
       .finally(() => setBoot(false));
   }, []);
+  // Success notices fade after a while; errors stay until dismissed.
+  useEffect(() => {
+    if (!notice) return;
+    const t = setTimeout(() => setNotice(""), 8000);
+    return () => clearTimeout(t);
+  }, [notice]);
   const eventParams = useCallback(() => {
     const p = new URLSearchParams();
     for (const [k, v] of Object.entries(eventFilters))
       if (v)
         p.set(
           k,
-          k === "from" || k === "to" ? new Date(v).toISOString() : String(v),
+          k === "from" || k === "to"
+            ? romeLocalToIso(String(v), k === "to")
+            : String(v),
         );
     return p;
   }, [eventFilters]);
@@ -216,6 +237,8 @@ function App() {
   };
   const write = session?.user.role !== "lettura",
     admin = session?.user.role === "admin";
+  // Reads of a real device (inspector, import, events, card capture, editing it) are admin-only.
+  const canRead = (d: Item) => d.mode === "demo" || admin;
   const devices: Item[] = data.devices ?? [],
     people: Item[] = data.people ?? [],
     credentials: Item[] = data.credentials ?? [],
@@ -270,9 +293,11 @@ function App() {
   };
   const filtered = (items: Item[]) =>
     items.filter((r) =>
-      String(r.name ?? r.person_name ?? r.masked ?? "")
+      [r.name, r.person_name, r.masked, r.model, r.host, r.notes, r.kind]
+        .filter((v) => typeof v === "string")
+        .join(" ")
         .toLowerCase()
-        .includes(search.toLowerCase()),
+        .includes(search.trim().toLowerCase()),
     );
   const openForm = (
     title: string,
@@ -280,7 +305,8 @@ function App() {
     submit: (v: Item) => Promise<unknown>,
     description?: string,
     after?: (result: any) => void,
-  ) =>
+  ) => {
+    setError("");
     setModal({
       title,
       fields,
@@ -293,6 +319,7 @@ function App() {
         }
       },
     });
+  };
   const editAccess = (kind: "person" | "group", id: string) => {
     setError("");
     setAccessEdit({ kind, id });
@@ -320,16 +347,35 @@ function App() {
       d ? "Modifica dispositivo" : "Nuovo dispositivo",
       [
         { key: "name", label: "Nome", required: true, value: d?.name },
-        {
-          key: "model",
-          label: "Modello",
-          type: "select",
-          options: ["i60K", "i60", "A10", "i62"].map((v) => ({
-            value: v,
-            label: v,
-          })),
-          value: d?.model,
-        },
+        // Model and mode are fixed at registration: not offered when editing.
+        ...(d
+          ? []
+          : [
+              {
+                key: "model",
+                label: "Modello",
+                type: "select",
+                options: ["i60K", "i60", "A10", "i62"].map((v) => ({
+                  value: v,
+                  label: v,
+                })),
+              },
+              {
+                key: "mode",
+                label: "Modalità",
+                type: "select",
+                options: [
+                  ...(session?.demo
+                    ? [{ value: "demo", label: "Demo — simulazione locale" }]
+                    : []),
+                  {
+                    value: "real",
+                    label: "Reale — nessuna scrittura abilitata",
+                  },
+                ],
+                value: session?.demo ? "demo" : "real",
+              },
+            ]),
         { key: "host", label: "IP o hostname", required: true, value: d?.host },
         { key: "port", label: "Porta", type: "number", value: d?.port ?? 80 },
         {
@@ -342,18 +388,6 @@ function App() {
           ],
           value: d?.protocol,
         },
-        {
-          key: "mode",
-          label: "Modalità",
-          type: "select",
-          options: [
-            ...(session?.demo
-              ? [{ value: "demo", label: "Demo — simulazione locale" }]
-              : []),
-            { value: "real", label: "Reale — nessuna scrittura abilitata" },
-          ],
-          value: d?.mode ?? (session?.demo ? "demo" : "real"),
-        },
         ...(admin
           ? [
               {
@@ -362,10 +396,24 @@ function App() {
                 type: "checkbox",
                 value: !!d?.approved,
               },
+              ...(d?.mode === "real" && d.model !== "A10"
+                ? [
+                    {
+                      key: "writeApproved",
+                      label:
+                        "Approva scritture: aggiunta di carte e PIN (mai cancellazioni)",
+                      type: "checkbox",
+                      value: !!d.writeApproved,
+                      hint: "Richiede l’approvazione letture e FANVIL_WRITE_ENABLED=true. Si annulla se cambiano indirizzo, porta o protocollo.",
+                    },
+                  ]
+                : []),
               {
                 key: "username",
                 label: "Utente API",
-                hint: "Lascia vuoto per conservare il valore attuale",
+                hint: d
+                  ? "Lascia vuoto per conservare il valore attuale"
+                  : "Necessario per i dispositivi reali: senza credenziali ogni lettura fallisce",
               },
               {
                 key: "password",
@@ -381,7 +429,13 @@ function App() {
         if (!v.password) delete v.password;
         return api("/devices" + (d ? "/" + d.id : ""), d ? "PATCH" : "POST", v);
       },
-      "Modello e modalità sono fissati alla registrazione. Nessuna chiamata automatica al dispositivo.",
+      d
+        ? "Modello " +
+            d.model +
+            " e modalità " +
+            (d.mode === "demo" ? "demo" : "reale") +
+            " sono fissati alla registrazione. Nessuna chiamata automatica al dispositivo."
+        : "Modello e modalità non saranno più modificabili. Nessuna chiamata automatica al dispositivo.",
     );
   const personForm = (p?: Item) =>
     openForm(
@@ -407,20 +461,22 @@ function App() {
       (r) => !p && r?.id && editAccess("person", r.id),
     );
   const inspect = async (d: Item, operation = "deviceInfo") =>
-    act(async () => {
-      const r = await api("/devices/" + d.id + "/inspect", "POST", {
-        operation,
-      });
-      setDetail({
-        title: "API Inspector · " + d.name,
-        content: (
-          <>
-            <p>Fonte: {r.source}. Stato fisico porta: sconosciuto.</p>
-            <pre>{JSON.stringify(r, null, 2)}</pre>
-          </>
-        ),
-      });
+    act(() => runInspect(d, operation));
+  const runInspect = async (d: Item, operation: string) => {
+    const r = await api("/devices/" + d.id + "/inspect", "POST", {
+      operation,
     });
+    setDetail({
+      title: "API Inspector · " + d.name,
+      content: (
+        <>
+          <p>Fonte: {r.source}. Stato fisico porta: sconosciuto.</p>
+          <pre>{JSON.stringify(r, null, 2)}</pre>
+        </>
+      ),
+    });
+    return { notice: "Lettura completata" };
+  };
   const download = async (path: string, filename: string, method = "GET") =>
     act(async () => {
       const r = await fetch("/api" + path, {
@@ -600,6 +656,7 @@ function App() {
                 setSearch("");
                 setMobile(false);
                 setError("");
+                setNotice("");
               }}
             >
               <Icon index={i} />
@@ -614,7 +671,12 @@ function App() {
           <div className="safety">
             <span>◈</span>
             <div>
-              Controllo nella tua rete<small>Scritture hardware bloccate</small>
+              Controllo nella tua rete
+              <small>
+                {session.realWrite
+                  ? "Scritture: solo aggiunte verificate"
+                  : "Scritture hardware bloccate"}
+              </small>
             </div>
           </div>
           <div className="profile">
@@ -628,12 +690,11 @@ function App() {
             <button
               aria-label="Esci"
               title="Esci"
+              disabled={busy}
               onClick={() =>
-                void act(async () => {
-                  await api("/auth/logout", "POST", { confirm: true });
-                  setSession(null);
-                  setData({});
-                })
+                void api("/auth/logout", "POST", { confirm: true })
+                  .catch(() => undefined)
+                  .finally(() => signOut())
               }
             >
               ↪
@@ -695,7 +756,7 @@ function App() {
               <button disabled={loading || busy} onClick={() => void reload()}>
                 ↻ Aggiorna
               </button>
-              {write && page === "Dispositivi" && (
+              {write && page === "Dispositivi" && (admin || session.demo) && (
                 <button className="primary" onClick={() => deviceForm()}>
                   ＋ Nuovo dispositivo
                 </button>
@@ -756,7 +817,7 @@ function App() {
                       (v) => {
                         if (!v.value) delete v.value;
                         v.expiresAt = v.expiresAt
-                          ? new Date(v.expiresAt).toISOString()
+                          ? romeLocalToIso(v.expiresAt)
                           : null;
                         return api("/credentials", "POST", v);
                       },
@@ -967,18 +1028,31 @@ function App() {
                 <span>⌕</span>
                 <input
                   aria-label="Cerca"
-                  placeholder="Cerca per nome…"
+                  type="search"
+                  placeholder={
+                    page === "Dispositivi"
+                      ? "Cerca nome, modello o indirizzo…"
+                      : page === "Persone"
+                        ? "Cerca nome o note…"
+                        : "Cerca persona o valore mascherato…"
+                  }
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
               </label>
               <span className="muted">
-                {page === "Dispositivi"
-                  ? devices.length
-                  : page === "Persone"
-                    ? people.length
-                    : credentials.length}{" "}
-                elementi
+                {(() => {
+                  const all =
+                    page === "Dispositivi"
+                      ? devices
+                      : page === "Persone"
+                        ? people
+                        : credentials;
+                  const shown = filtered(all).length;
+                  return search.trim()
+                    ? `${shown} di ${all.length} elementi`
+                    : `${all.length} elementi`;
+                })()}
               </span>
             </div>
           )}
@@ -1014,6 +1088,18 @@ function App() {
                             ? "Approvato; soggetto alla configurazione LAN"
                             : "Non approvato"}
                         </dd>
+                        {d.mode === "real" && (
+                          <>
+                            <dt>Scritture</dt>
+                            <dd>
+                              {d.writeApproved
+                                ? session.realWrite
+                                  ? "Approvate: solo aggiunta carte e PIN"
+                                  : "Approvate, ma disabilitate nel server"
+                                : "Non approvate"}
+                            </dd>
+                          </>
+                        )}
                       </dl>
                       <h3>Relay</h3>
                       {d.relays.map((r: Item) => (
@@ -1097,10 +1183,17 @@ function App() {
                   <div className="panel-actions">
                     {write && (
                       <>
-                        <button disabled={busy} onClick={() => void inspect(d)}>
-                          Test connessione / Inspector
-                        </button>
+                        {canRead(d) && (
+                          <button
+                            disabled={busy}
+                            onClick={() => void inspect(d)}
+                          >
+                            Test connessione / Inspector
+                          </button>
+                        )}
                         <button
+                          hidden={!canRead(d)}
+                          disabled={busy}
                           onClick={() =>
                             openForm(
                               "Lettura diagnostica",
@@ -1116,16 +1209,19 @@ function App() {
                                     "cardsRead",
                                     "pinsRead",
                                     "eventsRead",
+                                    "userlistRead",
                                   ].map((v) => ({ value: v, label: v })),
                                 },
                               ],
-                              (v) => inspect(d, v.operation),
+                              (v) => runInspect(d, v.operation),
                             )
                           }
                         >
                           Altre letture
                         </button>
                         <button
+                          hidden={!canRead(d)}
+                          disabled={busy}
                           onClick={() =>
                             confirm(
                               "Importa in staging",
@@ -1139,7 +1235,13 @@ function App() {
                                   { confirm: true },
                                 );
                                 const x = r.summary;
-                                if (!x) return undefined;
+                                setPage("Sincronizzazioni");
+                                setSearch("");
+                                if (!x)
+                                  return {
+                                    notice:
+                                      "Staging pronto: riconcilia l’importazione qui sotto.",
+                                  };
                                 const partial =
                                   !x.cardsComplete || !x.pinsComplete;
                                 return {
@@ -1165,7 +1267,8 @@ function App() {
                                       : "") +
                                     (partial
                                       ? ". ATTENZIONE: lettura forse incompleta (limite pagine o risposta ripetuta dal firmware)"
-                                      : ""),
+                                      : "") +
+                                    ". Riconcilia l’importazione qui sotto.",
                                 };
                               },
                             )
@@ -1226,7 +1329,11 @@ function App() {
                             Leggi nuova tessera
                           </button>
                         )}
-                        <button onClick={() => deviceForm(d)}>Modifica</button>
+                        {canRead(d) && (
+                          <button onClick={() => deviceForm(d)}>
+                            Modifica
+                          </button>
+                        )}
                       </>
                     )}
                     {admin && (
@@ -1235,8 +1342,18 @@ function App() {
                         onClick={() =>
                           confirm(
                             "Rimuovi dispositivo",
-                            "Elimina solo l’inventario locale. Se esistono permessi associati, rimuoverli prima.",
-                            () => api("/devices/" + d.id, "DELETE"),
+                            "Elimina il dispositivo dall’inventario locale insieme ai permessi sui suoi relay, allo storico eventi e alla diagnostica. Il citofono non viene modificato.",
+                            async () => {
+                              const r = await api("/devices/" + d.id, "DELETE");
+                              return {
+                                notice:
+                                  "Dispositivo rimosso: " +
+                                  (r.rules ?? 0) +
+                                  " permessi e " +
+                                  (r.events ?? 0) +
+                                  " eventi eliminati",
+                              };
+                            },
                           )
                         }
                       >
@@ -1315,6 +1432,7 @@ function App() {
                               Modifica
                             </button>{" "}
                             <button
+                              hidden={!p.active}
                               onClick={() =>
                                 confirm(
                                   "Disattiva persona",
@@ -1428,14 +1546,15 @@ function App() {
                                         key: "expiresAt",
                                         label: "Scadenza",
                                         type: "datetime-local",
-                                        hint: "Inserisci l’ora locale del browser",
+                                        value: isoToRomeLocal(c.expires_at),
+                                        hint: "Ora di Roma. Svuota il campo per togliere la scadenza.",
                                       },
                                     ],
                                     (v) =>
                                       api("/credentials/" + c.id, "PATCH", {
                                         revoked: v.revoked,
                                         expiresAt: v.expiresAt
-                                          ? new Date(v.expiresAt).toISOString()
+                                          ? romeLocalToIso(v.expiresAt)
                                           : null,
                                       }),
                                   )
@@ -1444,6 +1563,7 @@ function App() {
                                 Modifica
                               </button>{" "}
                               <button
+                                hidden={!!c.revoked}
                                 onClick={() =>
                                   confirm(
                                     "Revoca credenziale",
@@ -1788,6 +1908,7 @@ function App() {
                     <option value="">Tutti</option>
                     <option value="granted">Consentito</option>
                     <option value="denied">Negato</option>
+                    <option value="unknown">Sconosciuto</option>
                   </select>
                 </label>
                 <label>
@@ -1855,7 +1976,7 @@ function App() {
                               key: "deviceId",
                               label: "Dispositivo",
                               type: "select",
-                              options: opts(devices),
+                              options: opts(devices.filter(canRead)),
                             },
                           ],
                           async (v) => {
@@ -1942,11 +2063,29 @@ function App() {
               <div className="info-strip compact">
                 <Icon index={6} />
                 <p>
-                  L’anteprima non modifica i dispositivi. L’applicazione è
-                  disponibile esclusivamente nella demo e preserva le
-                  credenziali sconosciute.
+                  L’anteprima non modifica i dispositivi. Nella demo
+                  l’applicazione simula aggiunte e rimozioni. Sui citofoni
+                  reali, se abilitato, «Scrivi sul citofono» aggiunge soltanto
+                  carte e PIN e li verifica rileggendo il dispositivo: nulla
+                  viene cancellato e le credenziali sconosciute restano intatte.
                 </p>
               </div>
+              {(data.imports ?? []).some(
+                (b: Item) => b.status === "pending",
+              ) && (
+                <div className="alert pending-imports" role="status">
+                  Ci sono importazioni da riconciliare.{" "}
+                  <button
+                    onClick={() =>
+                      document
+                        .getElementById("staging")
+                        ?.scrollIntoView({ behavior: "smooth" })
+                    }
+                  >
+                    Vai alla riconciliazione ↓
+                  </button>
+                </div>
+              )}
               <div className="section-heading">
                 <h2>Anteprime e applicazioni</h2>
                 {write && (
@@ -1995,7 +2134,15 @@ function App() {
                             : "neutral"
                       }
                     >
-                      {job.status}
+                      {(
+                        {
+                          preview: "Anteprima",
+                          applying: "In corso",
+                          applied: "Applicata",
+                          failed: "Da completare",
+                          conflict: "Superata: rigenerare",
+                        } as Record<string, string>
+                      )[job.status] ?? job.status}
                     </Badge>
                   </div>
                   {job.error && <p className="error-text">{job.error}</p>}
@@ -2006,7 +2153,9 @@ function App() {
                           tone={op.action === "remove" ? "amber" : "green"}
                         >
                           {op.action === "remove"
-                            ? "Rimozione esplicita"
+                            ? op.status === "manual"
+                              ? "Da rimuovere a mano sul citofono"
+                              : "Rimozione esplicita"
                             : "Aggiunta / aggiornamento"}
                         </Badge>
                         <span>
@@ -2016,7 +2165,18 @@ function App() {
                           {credentials.find((c) => c.id === op.credential_id)
                             ?.masked ?? "Valore protetto"}
                         </span>
-                        <small>{op.status}</small>
+                        <small>
+                          {(
+                            {
+                              pending: "da applicare",
+                              sent: "inviata",
+                              verified: "verificata sul dispositivo",
+                              unverified: "inviata, non trovata in rilettura",
+                              failed: "rifiutata o non inviata",
+                              manual: "non eseguita dalla console",
+                            } as Record<string, string>
+                          )[op.status] ?? op.status}
+                        </small>
                       </li>
                     ))}
                   </ul>
@@ -2025,135 +2185,209 @@ function App() {
                       Nessuna differenza applicabile rilevata.
                     </p>
                   )}
-                  {write && ["preview", "failed"].includes(job.status) && (
-                    <button
-                      className="primary"
-                      onClick={() =>
-                        confirm(
-                          "Applica anteprima",
-                          "Confermi tutte le operazioni elencate? Il server verifica che dati e stato remoto non siano cambiati. Sui dispositivi reali l’applicazione è bloccata.",
-                          () =>
-                            api("/sync/" + job.id + "/apply", "POST", {
-                              confirm: true,
-                            }),
-                        )
-                      }
-                    >
-                      Conferma applicazione demo
-                    </button>
-                  )}
+                  {(() => {
+                    const dev = devices.find((x) => x.id === job.device_id);
+                    const upserts = job.operations.filter(
+                      (op: Item) =>
+                        op.action === "upsert" &&
+                        ["pending", "failed"].includes(op.status),
+                    ).length;
+                    return (
+                      admin &&
+                      dev?.mode === "real" &&
+                      session.realWrite &&
+                      dev.writeApproved &&
+                      ["preview", "failed"].includes(job.status) &&
+                      upserts > 0 && (
+                        <button
+                          className="primary"
+                          disabled={busy}
+                          onClick={() =>
+                            confirm(
+                              "Scrivi sul citofono " + dev.name,
+                              "Verranno AGGIUNTE " +
+                                upserts +
+                                " credenziali sul citofono reale, una alla volta, poi il dispositivo viene riletto per verificarle. Nulla viene cancellato o modificato: le rimozioni restano da fare a mano. Il comando di aggiunta segue il manuale 0.8.7 ma non è ancora verificato su questo firmware: alla prima volta prova con una sola credenziale di test.",
+                              async () => {
+                                const r = await api(
+                                  "/sync/" + job.id + "/apply",
+                                  "POST",
+                                  { confirm: true },
+                                );
+                                return {
+                                  notice:
+                                    r.status === "applied"
+                                      ? "Scrittura completata e verificata sul citofono" +
+                                        (r.error ? ": " + r.error : "")
+                                      : "ATTENZIONE, scrittura non completata: " +
+                                        (r.error ?? "vedi le operazioni"),
+                                };
+                              },
+                            )
+                          }
+                        >
+                          Scrivi sul citofono
+                        </button>
+                      )
+                    );
+                  })()}
+                  {write &&
+                    ["preview", "failed"].includes(job.status) &&
+                    devices.find((x) => x.id === job.device_id)?.mode ===
+                      "demo" && (
+                      <button
+                        className="primary"
+                        onClick={() =>
+                          confirm(
+                            "Applica anteprima",
+                            "Confermi tutte le operazioni elencate? Il server verifica che dati e stato remoto non siano cambiati. Sui dispositivi reali l’applicazione è bloccata.",
+                            () =>
+                              api("/sync/" + job.id + "/apply", "POST", {
+                                confirm: true,
+                              }),
+                          )
+                        }
+                      >
+                        Conferma applicazione demo
+                      </button>
+                    )}
                 </section>
               ))}
               {!(data.sync ?? []).length && (
                 <Empty text="Prepara un’anteprima per confrontare stato desiderato e rilevato" />
               )}
-              <div className="section-heading">
+              <div className="section-heading" id="staging">
                 <h2>Importazioni in staging</h2>
               </div>
-              {(data.imports ?? []).map((b: Item) => (
-                <section className="panel sync-card" key={b.id}>
-                  <div className="section-heading">
-                    <h3>{nameOf(devices, b.device_id)}</h3>
-                    <Badge>{b.status}</Badge>
-                  </div>
-                  <p>
-                    {date(b.created_at)} · {b.items.length} elementi · nessuna
-                    cancellazione implicita
-                  </p>
-                  {b.items.map((i: Item) => (
-                    <div className="staging-item" key={i.id}>
-                      <strong>{i.name}</strong>
-                      <code>{i.masked}</code>
-                      <small>
-                        {i.existingPersonId
-                          ? "Identità già riconciliata"
-                          : i.candidates.length
-                            ? "Nome presente: scelta manuale necessaria"
-                            : "Nuova identità proposta"}
-                      </small>
+              {!(data.imports ?? []).length && (
+                <Empty text="Nessuna importazione: usa «Importa» su un dispositivo" />
+              )}
+              {[...(data.imports ?? [])]
+                .sort(
+                  (a: Item, b: Item) =>
+                    +(b.status === "pending") - +(a.status === "pending"),
+                )
+                .map((b: Item) => (
+                  <section className="panel sync-card" key={b.id}>
+                    <div className="section-heading">
+                      <h3>{nameOf(devices, b.device_id)}</h3>
+                      <Badge
+                        tone={b.status === "pending" ? "amber" : "neutral"}
+                      >
+                        {b.status === "pending"
+                          ? "Da riconciliare"
+                          : b.status === "applied"
+                            ? "Applicata"
+                            : b.status === "superseded"
+                              ? "Superata da una lettura più recente"
+                              : b.status}
+                      </Badge>
                     </div>
-                  ))}
-                  {write && b.status === "pending" && (
-                    <button
-                      className="primary"
-                      onClick={() =>
-                        openForm(
-                          "Riconcilia importazione",
-                          [
-                            ...b.items
-                              .filter((i: Item) => !i.existingPersonId)
-                              .map((i: Item) => ({
-                                key: i.id,
-                                label:
-                                  i.name +
-                                  " " +
-                                  i.masked +
-                                  (i.candidates.length
-                                    ? " — nome già presente"
-                                    : "") +
-                                  " → persona",
-                                type: "select",
-                                options: [
-                                  {
-                                    value: "",
-                                    label: i.candidates.length
-                                      ? "Crea nuova persona (non possibile: nome già presente)"
-                                      : "Crea nuova persona",
-                                  },
-                                  { value: "skip", label: "Non importare" },
-                                  // Same-name people first, never preselected: no automatic merge by name.
-                                  ...i.candidates.map((c: Item) => ({
-                                    value: c.id,
-                                    label: c.name + " (stesso nome)",
-                                  })),
-                                  ...opts(
-                                    people.filter(
-                                      (p) =>
-                                        !i.candidates.some(
-                                          (c: Item) => c.id === p.id,
-                                        ),
+                    <p>
+                      {date(b.created_at)} · {b.items.length} elementi · nessuna
+                      cancellazione implicita
+                    </p>
+                    {b.items.map((i: Item) => (
+                      <div className="staging-item" key={i.id}>
+                        <strong>{i.name}</strong>
+                        <code>{i.masked}</code>
+                        <small>
+                          {i.existingPersonId
+                            ? "Identità già riconciliata"
+                            : i.candidates.length
+                              ? "Nome presente: scelta manuale necessaria"
+                              : "Nuova identità proposta"}
+                        </small>
+                      </div>
+                    ))}
+                    {write && b.status === "pending" && (
+                      <button
+                        className="primary"
+                        onClick={() =>
+                          openForm(
+                            "Riconcilia importazione",
+                            [
+                              ...b.items
+                                .filter((i: Item) => !i.existingPersonId)
+                                .map((i: Item) => ({
+                                  key: i.id,
+                                  label:
+                                    i.name +
+                                    " " +
+                                    i.masked +
+                                    (i.candidates.length
+                                      ? " — nome già presente"
+                                      : "") +
+                                    " → persona",
+                                  type: "select",
+                                  // A same-name person exists: creating is refused, so the safe
+                                  // default is to skip until the operator picks someone.
+                                  value: i.candidates.length ? "skip" : "",
+                                  options: [
+                                    ...(i.candidates.length
+                                      ? []
+                                      : [
+                                          {
+                                            value: "",
+                                            label: "Crea nuova persona",
+                                          },
+                                        ]),
+                                    { value: "skip", label: "Non importare" },
+                                    // Same-name people first, never preselected: no automatic merge by name.
+                                    ...i.candidates.map((c: Item) => ({
+                                      value: c.id,
+                                      label: c.name + " (stesso nome)",
+                                    })),
+                                    ...opts(
+                                      people.filter(
+                                        (p) =>
+                                          !i.candidates.some(
+                                            (c: Item) => c.id === p.id,
+                                          ),
+                                      ),
                                     ),
-                                  ),
-                                ],
-                              })),
-                            {
-                              key: "confirm",
-                              label:
-                                "Confermo la riconciliazione nel database locale",
-                              type: "checkbox",
-                              required: true,
+                                  ],
+                                })),
+                              {
+                                key: "confirm",
+                                label:
+                                  "Confermo la riconciliazione nel database locale",
+                                type: "checkbox",
+                                required: true,
+                              },
+                            ],
+                            (v) => {
+                              const mappings = Object.fromEntries(
+                                Object.entries(v).filter(
+                                  ([k, value]) => k !== "confirm" && value,
+                                ),
+                              );
+                              return api(
+                                "/imports/" + b.id + "/reconcile",
+                                "POST",
+                                { confirm: true, mappings },
+                              ).then((r) => ({
+                                notice:
+                                  "Importazione applicata: " +
+                                  r.result.people +
+                                  " persone nuove, " +
+                                  r.result.credentials +
+                                  " credenziali, " +
+                                  r.result.skipped +
+                                  " voci saltate. Il gruppo «Accesso rilevato · " +
+                                  nameOf(devices, b.device_id) +
+                                  "» è stato aggiornato.",
+                              }));
                             },
-                          ],
-                          (v) => {
-                            const mappings = Object.fromEntries(
-                              Object.entries(v).filter(
-                                ([k, value]) => k !== "confirm" && value,
-                              ),
-                            );
-                            return api(
-                              "/imports/" + b.id + "/reconcile",
-                              "POST",
-                              { confirm: true, mappings },
-                            ).then((r) => ({
-                              notice:
-                                "Importazione applicata: " +
-                                r.result.people +
-                                " persone nuove, " +
-                                r.result.credentials +
-                                " credenziali, " +
-                                r.result.skipped +
-                                " voci saltate",
-                            }));
-                          },
-                          "Per ogni voce: crea una nuova persona, associala a una persona esistente o non importarla. Carta e PIN della stessa riga del citofono finiscono sulla stessa persona. Nessuna associazione automatica per nome: se il nome esiste già, scegli la persona o salta la voce. Viene modificato solo il database locale, mai il citofono.",
-                        )
-                      }
-                    >
-                      Riconcilia
-                    </button>
-                  )}
-                </section>
-              ))}
+                            "Per ogni voce: crea una nuova persona, associala a una persona esistente o non importarla. Le voci nuove con lo stesso nome (ad esempio carta e PIN) finiscono sulla stessa persona. Nessuna associazione automatica a persone già presenti: se il nome esiste già la voce è preimpostata su «Non importare» finché non scegli la persona. Viene modificato solo il database locale, mai il citofono.",
+                          )
+                        }
+                      >
+                        Riconcilia
+                      </button>
+                    )}
+                  </section>
+                ))}
             </>
           )}
           {page === "Impostazioni" && (
@@ -2174,7 +2408,13 @@ function App() {
                     </dd>
                     <dt>Scritture reali</dt>
                     <dd>
-                      <Badge tone="amber">Bloccate</Badge>
+                      {data.settings?.realWrite ? (
+                        <Badge tone="green">
+                          Solo aggiunta carte e PIN, con dispositivo approvato
+                        </Badge>
+                      ) : (
+                        <Badge tone="amber">Bloccate</Badge>
+                      )}
                     </dd>
                   </dl>
                   <p>
@@ -2387,7 +2627,10 @@ function App() {
           {...modal}
           error={error}
           busy={busy}
-          close={() => setModal(null)}
+          close={() => {
+            setModal(null);
+            setError("");
+          }}
         />
       )}
       {accessEdit &&
@@ -2415,7 +2658,7 @@ function App() {
                 if (
                   await act(
                     () => api(path, "PUT", body),
-                    "Accessi salvati: applica la sincronizzazione per renderli effettivi sui citofoni",
+                    "Accessi salvati nel database locale. Per portarli su un citofono reale: Sincronizzazioni → Nuova anteprima → Scrivi sul citofono (solo aggiunte, se le scritture sono abilitate).",
                   )
                 )
                   setAccessEdit(null);
@@ -2452,13 +2695,16 @@ function CardCapture({
     [result, setResult] = useState<Item | null>(null),
     [error, setError] = useState(""),
     [attempts, setAttempts] = useState(0),
-    [personId, setPersonId] = useState(people[0]?.id ?? ""),
-    [saved, setSaved] = useState("");
+    // Person, saved message and in-flight save tracked per detected card.
+    [personFor, setPersonFor] = useState<Record<string, string>>({}),
+    [saved, setSaved] = useState<Record<string, string>>({}),
+    [saving, setSaving] = useState("");
+  const personOf = (value: string) => personFor[value] ?? people[0]?.id ?? "";
   const base = "/devices/" + device.id + "/card-capture";
   const start = async () => {
     setError("");
     setResult(null);
-    setSaved("");
+    setSaved({});
     setState("starting");
     try {
       const r = await api(base, "POST", { confirm: true });
@@ -2491,7 +2737,10 @@ function CardCapture({
     return () => clearTimeout(t);
   }, [state, attempts, poll]);
   const save = async (value: string) => {
+    if (saving) return;
+    const personId = personOf(value);
     setError("");
+    setSaving(value);
     try {
       await api("/credentials", "POST", {
         personId,
@@ -2503,10 +2752,12 @@ function CardCapture({
       const m =
         "Tessera salvata per " +
         (people.find((p) => p.id === personId)?.name ?? "la persona");
-      setSaved(m);
+      setSaved((v) => ({ ...v, [value]: m }));
       onSaved(m);
     } catch (e) {
       setError((e as Error).message);
+    } finally {
+      setSaving("");
     }
   };
   return (
@@ -2567,8 +2818,11 @@ function CardCapture({
                 Assegna a persona
                 <select
                   aria-label="Assegna a persona"
-                  value={personId}
-                  onChange={(e) => setPersonId(e.target.value)}
+                  value={personOf(c.value)}
+                  disabled={!!saved[c.value]}
+                  onChange={(e) =>
+                    setPersonFor((v) => ({ ...v, [c.value]: e.target.value }))
+                  }
                 >
                   {people.map((p) => (
                     <option key={p.id} value={p.id}>
@@ -2579,16 +2833,14 @@ function CardCapture({
               </label>
               <button
                 className="primary"
-                disabled={!!saved}
+                disabled={!!saved[c.value] || !!saving}
                 onClick={() => void save(c.value)}
               >
-                Salva come credenziale RFID
+                {saving === c.value
+                  ? "Salvataggio…"
+                  : "Salva come credenziale RFID"}
               </button>
-              {saved && (
-                <small>
-                  {saved}. Applicala al citofono con la sincronizzazione.
-                </small>
-              )}
+              {saved[c.value] && <small>{saved[c.value]}.</small>}
             </div>
           ) : (
             <p className="muted">Crea prima una persona per assegnarla.</p>
@@ -2890,7 +3142,8 @@ function Dialog({
   children: React.ReactNode;
   close: () => void;
 }) {
-  const ref = React.useRef<HTMLDialogElement>(null);
+  const ref = React.useRef<HTMLDialogElement>(null),
+    pressedOutside = React.useRef(false);
   useEffect(() => {
     const el = ref.current!;
     el.showModal();
@@ -2900,8 +3153,27 @@ function Dialog({
     <dialog
       ref={ref}
       onCancel={close}
+      // Close only when both press and release happen on the backdrop, outside the box:
+      // clicks in the dialog padding or a text selection ending outside keep the form open.
+      onMouseDown={(e) => {
+        const r = ref.current!.getBoundingClientRect();
+        pressedOutside.current =
+          e.target === ref.current &&
+          (e.clientX < r.left ||
+            e.clientX > r.right ||
+            e.clientY < r.top ||
+            e.clientY > r.bottom);
+      }}
       onClick={(e) => {
-        if (e.target === ref.current) close();
+        const r = ref.current!.getBoundingClientRect();
+        const outside =
+          e.target === ref.current &&
+          (e.clientX < r.left ||
+            e.clientX > r.right ||
+            e.clientY < r.top ||
+            e.clientY > r.bottom);
+        if (outside && pressedOutside.current) close();
+        pressedOutside.current = false;
       }}
       aria-label={title}
     >

@@ -1,4 +1,8 @@
-import Fastify, { type FastifyRequest, type FastifyReply } from "fastify";
+import Fastify, {
+  LogController,
+  type FastifyRequest,
+  type FastifyReply,
+} from "fastify";
 import cookie from "@fastify/cookie";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
@@ -27,6 +31,7 @@ import {
   normalizeDeviceInfo,
   assertRealWriteBlocked,
   type ReadOperation,
+  type WriteOperation,
 } from "../../../packages/fanvil-core/src/index.ts";
 import {
   schemas,
@@ -53,6 +58,7 @@ import {
   publicCredential,
   preview,
   apply,
+  applyReal,
   stage,
   batchView,
   reconcile,
@@ -90,7 +96,9 @@ export async function buildApp(config: Config, existingStore?: Store) {
         'res.headers["set-cookie"]',
       ],
     },
-    disableRequestLogging: true,
+    logController: new LogController({ disableRequestLogging: true }),
+    // Behind Coolify/Traefik: client IPs for rate limiting come from X-Forwarded-For.
+    trustProxy: config.trustProxy ?? false,
     bodyLimit: 65536,
   });
   app.decorateRequest("user", null);
@@ -308,7 +316,7 @@ export async function buildApp(config: Config, existingStore?: Store) {
       csrf,
       demo: config.demo,
       realRead: config.realRead,
-      realWrite: false,
+      realWrite: !!config.realWrite,
     };
   });
   route("GET", "/api/auth/me", "Sessione corrente", undefined, (req) => ({
@@ -316,7 +324,7 @@ export async function buildApp(config: Config, existingStore?: Store) {
     csrf: req.csrf,
     demo: config.demo,
     realRead: config.realRead,
-    realWrite: false,
+    realWrite: !!config.realWrite,
   }));
   route("POST", "/api/auth/logout", "Logout", confirmSchema, (req, reply) => {
     s.run("DELETE FROM sessions WHERE token_hash=?", req.sessionHash);
@@ -329,7 +337,9 @@ export async function buildApp(config: Config, existingStore?: Store) {
       .map((d) => publicDevice(s, d)),
     people: s.get("SELECT COUNT(*) count FROM people")!.count,
     pending: s.get(
-      "SELECT COUNT(*) count FROM sync_jobs WHERE status IN ('preview','conflict','failed')",
+      // Only jobs that can be applied: demo, or real devices approved for writes.
+      "SELECT COUNT(*) count FROM sync_jobs j JOIN devices d ON d.id=j.device_id WHERE (d.mode='demo' OR (?=1 AND d.write_approved=1)) AND j.status IN ('preview','conflict','failed')",
+      +!!config.realWrite,
     )!.count,
     events: s.all(
       "SELECT e.*,d.name device_name,r.name relay_name,p.name person_name FROM access_events e JOIN devices d ON e.device_id=d.id LEFT JOIN relays r ON r.id=e.relay_id LEFT JOIN people p ON p.id=e.person_id ORDER BY e.occurred_at DESC LIMIT 8",
@@ -373,6 +383,7 @@ export async function buildApp(config: Config, existingStore?: Store) {
       if (
         d.mode === "real" ||
         v.approved !== undefined ||
+        v.writeApproved !== undefined ||
         v.username !== undefined ||
         v.password !== undefined
       )
@@ -384,7 +395,30 @@ export async function buildApp(config: Config, existingStore?: Store) {
       const credentials = d.secret
         ? secrets.decrypt(d.secret)
         : { username: "", password: "" };
+      const approved = v.approved === undefined ? !!d.approved : v.approved;
+      // Write approval needs read approval (writes are verified by re-reading) and is
+      // dropped when the target changes, unless given again in the same request.
+      const targetChanged =
+        (v.host !== undefined && v.host !== d.host) ||
+        (v.port !== undefined && v.port !== d.port) ||
+        (v.protocol !== undefined && v.protocol !== d.protocol);
+      const writeApproved =
+        approved &&
+        d.mode === "real" &&
+        d.model !== "A10" &&
+        (v.writeApproved ?? (!targetChanged && !!d.write_approved));
+      if (v.writeApproved && approved && !writeApproved)
+        fail(
+          "Le scritture richiedono un dispositivo reale, non A10, approvato per le letture",
+        );
       s.transaction(() => {
+        s.run(
+          "UPDATE devices SET write_approved=? WHERE id=?",
+          +writeApproved,
+          key,
+        );
+        if (writeApproved !== !!d.write_approved)
+          audit(req, "device.write_approval", key, { writeApproved });
         s.run(
           "UPDATE devices SET name=?,host=?,port=?,protocol=?,approved=?,secret=?,revision=revision+1 WHERE id=?",
           v.name ?? d.name,
@@ -414,6 +448,7 @@ export async function buildApp(config: Config, existingStore?: Store) {
       admin(req);
       const key = getId(req);
       required(s, "devices", key);
+      let removed = { rules: 0, events: 0 };
       s.transaction(() => {
         // The generated "access observed" group is derived from this device: it goes with it.
         const g = s.get(
@@ -424,10 +459,19 @@ export async function buildApp(config: Config, existingStore?: Store) {
           s.run("DELETE FROM access_rules WHERE group_id=?", g.group_id);
           s.run("DELETE FROM access_groups WHERE id=?", g.group_id);
         }
+        // Permissions on a removed device have no meaning: they go too (counted in audit).
+        const rules = Number(
+          s.run("DELETE FROM access_rules WHERE device_id=?", key).changes,
+        );
+        const events = Number(
+          s.get("SELECT COUNT(*) n FROM access_events WHERE device_id=?", key)!
+            .n,
+        );
         s.run("DELETE FROM devices WHERE id=?", key);
-        audit(req, "device.delete.local", key);
+        audit(req, "device.delete.local", key, { rules, events });
+        removed = { rules, events };
       });
-      return { ok: true };
+      return { ok: true, ...removed };
     },
   );
   route("PATCH", "/api/relays/:id", "Nome logico relay", relaySchema, (req) => {
@@ -457,6 +501,7 @@ export async function buildApp(config: Config, existingStore?: Store) {
   );
   const client = new FanvilHttpClient({
     enabled: config.realRead,
+    writeEnabled: !!config.realWrite,
     cidrs: config.cidrs,
     timeoutMs: config.timeoutMs,
   });
@@ -1056,8 +1101,68 @@ export async function buildApp(config: Config, existingStore?: Store) {
       const key = getId(req);
       const d = required(s, "devices", required(s, "sync_jobs", key).device_id);
       if (d.mode === "real") {
-        audit(req, "sync.apply.blocked", key);
-        assertRealWriteBlocked();
+        admin(req);
+        if (!config.realWrite || !d.write_approved || !d.approved) {
+          audit(req, "sync.apply.blocked", key);
+          fail(
+            !config.realWrite
+              ? "Scritture reali disabilitate: impostare FANVIL_WRITE_ENABLED=true (con FANVIL_READ_ENABLED=true) e ridistribuire"
+              : "Dispositivo non approvato per le scritture: abilitarlo nella modifica del dispositivo",
+            409,
+          );
+        }
+        if (!d.secret) fail("Credenziali dispositivo mancanti", 409);
+        const auth = secrets.decrypt(d.secret);
+        const writer = async (op: WriteOperation) => {
+          try {
+            const r = await client.write(
+              {
+                ...d,
+                approved: !!d.approved,
+                writeApproved: !!d.write_approved,
+                ...auth,
+              } as any,
+              op,
+            );
+            s.run(
+              "INSERT INTO diagnostics VALUES(?,?,?,?,?)",
+              randomUUID(),
+              d.id,
+              op.kind,
+              JSON.stringify({ source: "real", success: true, write: true }),
+              now(),
+            );
+            return r;
+          } catch (error) {
+            const failure = safeReadError(error);
+            s.run(
+              "INSERT INTO diagnostics VALUES(?,?,?,?,?)",
+              randomUUID(),
+              d.id,
+              op.kind,
+              JSON.stringify({
+                source: "real",
+                success: false,
+                write: true,
+                code: failure.code,
+                message: failure.message,
+                ...(failure.remoteStatus
+                  ? { status: failure.remoteStatus }
+                  : {}),
+              }),
+              now(),
+            );
+            throw failure;
+          }
+        };
+        return applyReal(
+          s,
+          secrets,
+          key,
+          req.user!.id,
+          writer,
+          readerFor(d, req.user!.id),
+        );
       }
       return apply(s, secrets, key, req.user!.id);
     },
@@ -1255,7 +1360,18 @@ export async function buildApp(config: Config, existingStore?: Store) {
           passwordHash,
           key,
         );
-        s.run("DELETE FROM sessions WHERE user_id=?", key);
+        // Sign the user out only when access actually changed; an admin editing
+        // themselves keeps the current session and loses the others.
+        const changed =
+          !!v.password ||
+          (v.role !== undefined && v.role !== u.role) ||
+          (v.active !== undefined && v.active !== !!u.active);
+        if (changed)
+          s.run(
+            "DELETE FROM sessions WHERE user_id=? AND token_hash<>?",
+            key,
+            key === req.user!.id ? (req.sessionHash ?? "") : "",
+          );
         audit(req, "user.update", key, {
           role: v.role ?? u.role,
           active: v.active ?? !!u.active,
@@ -1290,7 +1406,7 @@ export async function buildApp(config: Config, existingStore?: Store) {
             "content-disposition",
             'attachment; filename="fanvil-backup.sqlite"',
           )
-          .header("x-fanvil-schema-version", "1")
+          .header("x-fanvil-schema-version", String(s.schemaVersion()))
           .type("application/vnd.sqlite3")
           .send(await readFile(file));
       } finally {
@@ -1301,11 +1417,11 @@ export async function buildApp(config: Config, existingStore?: Store) {
   route("GET", "/api/settings", "Configurazione sicura", undefined, (req) => ({
     demo: config.demo,
     realRead: config.realRead,
-    realWrite: false,
+    realWrite: !!config.realWrite,
     retentionDays: config.retentionDays,
     timezone: "Europe/Rome",
     role: req.user!.role,
-    backupSchemaVersion: 1,
+    backupSchemaVersion: s.schemaVersion(),
   }));
   await app.register(swaggerUi, { routePrefix: "/api/docs", staticCSP: true });
   if (config.webRoot && existsSync(config.webRoot)) {
@@ -1338,6 +1454,7 @@ export async function buildApp(config: Config, existingStore?: Store) {
         s.audit(null, "events.retention", null, { count: Number(count) });
     });
   };
+  purge();
   const timer = setInterval(purge, 3600000);
   timer.unref();
   // Automatic event collection from every approved real device (read-only).

@@ -5,3 +5,6 @@ data
 .env
 test-results
 playwright-report
+*.sqlite*
+apps/web/dist
+coverage

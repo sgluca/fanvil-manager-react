@@ -1,5 +1,9 @@
 import { FanvilReadError, httpReadError, safeReadError } from "./errors.ts";
-import { parseDeviceInfo } from "./manual.ts";
+import {
+  parseDeviceInfo,
+  documentedCardAdd,
+  documentedPinAdd,
+} from "./manual.ts";
 import {
   createCipheriv,
   createDecipheriv,
@@ -184,9 +188,53 @@ export type Target = {
   port: number;
   protocol: "http" | "https";
   approved: boolean;
+  writeApproved?: boolean;
   username: string;
   password: string;
 };
+// The only writes the client can send: additive card/PIN creation as documented in the
+// manual 0.8.7 (§3.7, §3.8). No delete, edit, import, reboot, relay or time command exists.
+export type WriteOperation =
+  | {
+      kind: "cardAdd";
+      name: string;
+      cardNumber: string;
+      relay: "1" | "2" | "all";
+    }
+  | {
+      kind: "pinAdd";
+      name: string;
+      password: string;
+      refid: string;
+      relay: "1" | "2" | "all";
+    };
+export function writeSpec(op: WriteOperation) {
+  if (op.kind === "cardAdd")
+    return {
+      method: "POST",
+      path: "/api/card_info",
+      body: documentedCardAdd({
+        name: op.name,
+        cardNumber: op.cardNumber,
+        relay: op.relay,
+      }),
+    };
+  if (op.kind === "pinAdd")
+    return {
+      method: "POST",
+      path: "/api/password_info",
+      body: documentedPinAdd({
+        name: op.name,
+        password: op.password,
+        refid: op.refid,
+        relay: op.relay,
+      }),
+    };
+  throw new FanvilReadError(
+    "FANVIL_TARGET",
+    "Operazione di scrittura non ammessa",
+  );
+}
 export function addressAllowed(address: string, cidrs: string[]) {
   try {
     const a = ipaddr.process(address);
@@ -283,6 +331,7 @@ export class FanvilHttpClient {
   constructor(
     private options: {
       enabled: boolean;
+      writeEnabled?: boolean;
       cidrs: string[];
       timeoutMs: number;
       maxBytes?: number;
@@ -305,6 +354,46 @@ export class FanvilHttpClient {
         "FANVIL_NOT_APPROVED",
         "Dispositivo o operazione non approvati: abilitare l’approvazione per le letture nel dispositivo",
       );
+    return this.send(
+      target,
+      readSpec(operation, page, options),
+      operation === "userlistRead",
+    );
+  }
+  // Additive write, sent only when writes are enabled at runtime AND the device is approved
+  // for writes. Success requires the documented application code 200.
+  async write(
+    target: Target,
+    op: WriteOperation,
+  ): Promise<{ status: number; body: unknown }> {
+    if (!this.options.writeEnabled)
+      throw new FanvilReadError(
+        "FANVIL_WRITE_DISABLED",
+        "Scritture reali disabilitate: impostare FANVIL_WRITE_ENABLED=true a runtime e ridistribuire il servizio",
+      );
+    if (!target.approved || !target.writeApproved)
+      throw new FanvilReadError(
+        "FANVIL_WRITE_NOT_APPROVED",
+        "Dispositivo non approvato per le scritture: abilitarlo nella modifica del dispositivo",
+      );
+    const response = await this.send(target, writeSpec(op), false);
+    const code = (response.body as any)?.code;
+    if (String(code) !== "200")
+      throw new FanvilReadError(
+        "FANVIL_WRITE_REJECTED",
+        "Il dispositivo ha rifiutato la scrittura (codice applicativo " +
+          (typeof code === "string" || typeof code === "number"
+            ? String(code).slice(0, 12)
+            : "assente") +
+          "): il comando potrebbe non essere supportato dal firmware",
+      );
+    return response;
+  }
+  private async send(
+    target: Target,
+    spec: { method: string; path: string; body?: unknown },
+    text: boolean,
+  ): Promise<{ status: number; body: unknown }> {
     if (
       !/^[a-zA-Z0-9.-]{1,253}$/.test(target.host) ||
       !Number.isInteger(target.port) ||
@@ -359,7 +448,6 @@ export class FanvilHttpClient {
           "Indirizzo fuori dalla LAN autorizzata: verificare FANVIL_ALLOWED_CIDRS; sono esclusi IP pubblici, loopback e link-local",
         );
       const address = addresses[0];
-      const spec = readSpec(operation, page, options);
       const body =
         spec.body === undefined ? undefined : JSON.stringify(spec.body);
       return await new Promise((resolve, reject) => {
@@ -414,12 +502,7 @@ export class FanvilHttpClient {
                 resolve({
                   status: res.statusCode ?? 200,
                   // /api/userlist answers CSV text, every other read answers JSON.
-                  body:
-                    operation === "userlistRead"
-                      ? raw
-                      : raw
-                        ? JSON.parse(raw)
-                        : null,
+                  body: text ? raw : raw ? JSON.parse(raw) : null,
                 });
               } catch {
                 reject(

@@ -7,12 +7,29 @@ export type Config = {
   origin: string;
   demo: boolean;
   realRead: boolean;
+  // Additive card/PIN writes; only with real reads (needed to verify each write).
+  realWrite?: boolean;
   cidrs: string[];
   timeoutMs: number;
   retentionDays: number;
   eventCollectMinutes: number;
+  trustProxy?: boolean | string;
   webRoot?: string;
 };
+// Default: trust forwarding headers only from private/loopback peers (Coolify proxy network).
+const DEFAULT_TRUSTED_PROXIES = "loopback,linklocal,uniquelocal";
+function trustProxyFromEnv(value: string | undefined): boolean | string {
+  const v = (value ?? "").trim();
+  if (!v || v === "true") return DEFAULT_TRUSTED_PROXIES;
+  if (v === "false") return false;
+  if (!/^[0-9a-zA-Z.:/,\s]+$/.test(v))
+    throw Error("TRUST_PROXY deve essere false, true o un elenco di IP/CIDR");
+  return v
+    .split(",")
+    .map((x) => x.trim())
+    .filter(Boolean)
+    .join(",");
+}
 export function configFromEnv(): Config {
   const key = process.env.ENCRYPTION_KEY ?? "",
     secret = process.env.SESSION_SECRET ?? "";
@@ -49,6 +66,9 @@ export function configFromEnv(): Config {
     origin,
     demo: process.env.DEMO_MODE === "true",
     realRead: process.env.FANVIL_READ_ENABLED === "true",
+    realWrite:
+      process.env.FANVIL_READ_ENABLED === "true" &&
+      process.env.FANVIL_WRITE_ENABLED === "true",
     cidrs: (process.env.FANVIL_ALLOWED_CIDRS ?? "")
       .split(",")
       .map((value) => value.trim())
@@ -56,6 +76,7 @@ export function configFromEnv(): Config {
     timeoutMs,
     retentionDays,
     eventCollectMinutes,
+    trustProxy: trustProxyFromEnv(process.env.TRUST_PROXY),
     webRoot: resolve("apps/web/dist"),
   };
 }

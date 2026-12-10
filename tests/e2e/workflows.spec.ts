@@ -69,7 +69,7 @@ test("login, persona, RFID, permesso, sync e import non distruttivo", async ({
     .click();
   await page.getByLabel("Confermo questa operazione").check();
   await page.getByRole("button", { name: "Salva e conferma" }).click();
-  await expect(page.getByText("applied", { exact: true })).toBeVisible();
+  await expect(page.getByText("Applicata", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: /^Dispositivi/ }).click();
   const card = page
     .locator(".inventory-card")

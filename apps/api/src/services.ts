@@ -9,6 +9,7 @@ import {
   PAGE_SIZE,
   type ReadOperation,
   type ReadOptions,
+  type WriteOperation,
 } from "../../../packages/fanvil-core/src/index.ts";
 import {
   parseCredentialsPage,
@@ -131,6 +132,7 @@ export function publicDevice(s: Store, r: Row) {
   return deviceDto.parse({
     ...v,
     approved: !!v.approved,
+    writeApproved: !!v.write_approved,
     hasCredentials: !!r.secret,
     relays: s.all(
       "SELECT * FROM relays WHERE device_id=? ORDER BY number",
@@ -199,8 +201,14 @@ export function preview(
       "SELECT * FROM device_credentials WHERE device_id=?",
       deviceId,
     );
-    const existing = device.mode === "demo" ? remote(s, secrets, deviceId) : [];
+    const real = device.mode === "real";
+    const existing = real ? [] : remote(s, secrets, deviceId);
+    // Real device: what was observed there (import or verified write) is already present.
+    const present = new Set(
+      known.filter((k) => k.credential_id).map((k) => k.credential_id),
+    );
     for (const c of desired) {
+      if (real && present.has(c.id)) continue;
       const mapping = known.find((k) => k.credential_id === c.id);
       const remoteId = mapping?.remote_id ?? "managed-" + c.id;
       const relayNumbers = s
@@ -241,6 +249,27 @@ export function preview(
       if (!k.credential_id) continue;
       const c = required(s, "credentials", k.credential_id);
       if (desired.some((v) => v.id === c.id)) continue;
+      if (real) {
+        // Never deleted by the console (no verified delete command): listed for manual removal
+        // when the credential was explicitly withdrawn locally.
+        const person = required(s, "people", c.person_id);
+        const withdrawn =
+          !!c.revoked ||
+          !person.active ||
+          (!!c.expires_at && c.expires_at <= now());
+        if (!withdrawn) continue;
+        s.run(
+          "INSERT INTO sync_operations VALUES(?,?,?,?,?,?,?)",
+          randomUUID(),
+          jobId,
+          c.id,
+          k.remote_id,
+          "remove",
+          "manual",
+          secrets.encrypt({ remoteId: k.remote_id }),
+        );
+        continue;
+      }
       if (k.state !== "synced" && !c.revoked) continue;
       if (!existing.some((v) => v.remoteId === k.remote_id)) continue;
       s.run(
@@ -258,7 +287,7 @@ export function preview(
   });
   return jobView(s, jobId);
 }
-export function jobView(s: Store, id: string) {
+export function jobView(s: Store, id: string): Row {
   return {
     ...required(s, "sync_jobs", id),
     operations: s.all(
@@ -339,6 +368,280 @@ export function apply(s: Store, secrets: Secrets, id: string, actor: string) {
   }
   return jobView(s, id);
 }
+// Real-device apply: additive writes only (card_info/password_info "add"), one at a time,
+// then a full re-read of the device to verify each write. Removals are never sent.
+const applying = new Set<string>();
+export type DeviceWriter = (op: WriteOperation) => Promise<unknown>;
+const relayParam = (numbers: number[], relayCount: number) =>
+  numbers.length >= relayCount ? "all" : (String(numbers[0] ?? 1) as "1" | "2");
+export async function applyReal(
+  s: Store,
+  secrets: Secrets,
+  id: string,
+  actor: string,
+  writer: DeviceWriter,
+  reader: DeviceReader,
+): Promise<Row> {
+  const job = required(s, "sync_jobs", id),
+    device = required(s, "devices", job.device_id);
+  if (job.status === "applied") return jobView(s, id);
+  if (!["preview", "failed"].includes(job.status))
+    fail("Anteprima non applicabile", 409);
+  if (job.snapshot_hash !== snapshot(s, device.id)) {
+    s.run(
+      "UPDATE sync_jobs SET status='conflict',error=? WHERE id=?",
+      "Stato cambiato: rigenerare anteprima",
+      id,
+    );
+    s.audit(actor, "sync.conflict", id);
+    fail("Stato cambiato: rigenerare anteprima", 409);
+  }
+  if (applying.has(device.id))
+    fail("Applicazione già in corso su questo dispositivo", 409);
+  applying.add(device.id);
+  try {
+    s.run("UPDATE sync_jobs SET status='applying',error=NULL WHERE id=?", id);
+    const relayCount = Number(
+      s.get("SELECT COUNT(*) n FROM relays WHERE device_id=?", device.id)!.n,
+    );
+    // Retry sends only what was never accepted; "unverified" writes are not resent blindly.
+    const ops = s.all(
+      "SELECT * FROM sync_operations WHERE job_id=? AND action='upsert' AND status IN ('pending','failed')",
+      id,
+    );
+    const rejected: string[] = [];
+    for (const op of ops) {
+      const p = secrets.decrypt(op.payload);
+      const relay = relayParam(p.relayNumbers ?? [], relayCount);
+      try {
+        await writer(
+          p.kind === "rfid"
+            ? { kind: "cardAdd", name: p.name, cardNumber: p.value, relay }
+            : {
+                kind: "pinAdd",
+                name: p.name,
+                password: p.value,
+                // Reference id chosen by the console, stable for this credential.
+                refid:
+                  "fm" +
+                  String(op.credential_id).replace(/-/g, "").slice(0, 10),
+                relay,
+              },
+        );
+        s.run("UPDATE sync_operations SET status='sent' WHERE id=?", op.id);
+      } catch (error) {
+        rejected.push((error as any)?.code ?? "FANVIL_WRITE");
+        s.run("UPDATE sync_operations SET status='failed' WHERE id=?", op.id);
+      }
+    }
+    // Verification: re-read every card/PIN and look for each written value.
+    let present: Set<string> | null = null;
+    try {
+      const { items } = await readDeviceCredentials(secrets, reader);
+      present = new Set(
+        items
+          .filter((i) => i.value)
+          .map((i) => secrets.fingerprint(i.kind, i.value!)),
+      );
+    } catch {
+      present = null;
+    }
+    const sent = s.all(
+      "SELECT * FROM sync_operations WHERE job_id=? AND action='upsert' AND status IN ('sent','unverified')",
+      id,
+    );
+    let verified = 0,
+      unverified = 0;
+    s.transaction(() => {
+      for (const op of sent) {
+        const p = secrets.decrypt(op.payload);
+        if (present?.has(secrets.fingerprint(p.kind, p.value))) {
+          verified++;
+          s.run(
+            "UPDATE sync_operations SET status='verified' WHERE id=?",
+            op.id,
+          );
+          s.run(
+            "INSERT INTO device_credentials VALUES(?,?,?,?,?,?) ON CONFLICT(device_id,remote_id) DO UPDATE SET credential_id=excluded.credential_id,state=excluded.state,observed_json=excluded.observed_json",
+            randomUUID(),
+            device.id,
+            op.credential_id,
+            op.remote_id,
+            "synced",
+            JSON.stringify({ present: true, source: "real-write" }),
+          );
+        } else {
+          unverified++;
+          s.run(
+            "UPDATE sync_operations SET status='unverified' WHERE id=?",
+            op.id,
+          );
+        }
+      }
+      const pendingUpserts = Number(
+        s.get(
+          "SELECT COUNT(*) n FROM sync_operations WHERE job_id=? AND action='upsert' AND status<>'verified'",
+          id,
+        )!.n,
+      );
+      const manual = Number(
+        s.get(
+          "SELECT COUNT(*) n FROM sync_operations WHERE job_id=? AND status='manual'",
+          id,
+        )!.n,
+      );
+      const notes = [
+        rejected.length
+          ? rejected.length +
+            " scritture rifiutate (" +
+            [...new Set(rejected)].join(", ") +
+            ")"
+          : "",
+        unverified
+          ? unverified +
+            " inviate ma non trovate nella rilettura" +
+            (present ? "" : " (rilettura fallita)") +
+            ": controllare sul citofono e reimportare prima di riprovare"
+          : "",
+        manual ? manual + " rimozioni da eseguire a mano sul citofono" : "",
+      ].filter(Boolean);
+      s.run(
+        "UPDATE sync_jobs SET status=?,error=? WHERE id=?",
+        pendingUpserts ? "failed" : "applied",
+        notes.join("; ") || null,
+        id,
+      );
+      if (verified)
+        s.run(
+          "UPDATE device_capabilities SET state='verified',reason=?,source='real-readback' WHERE device_id=? AND key='credentialWrite'",
+          "Aggiunta verificata con rilettura il " +
+            now().slice(0, 10) +
+            (device.firmware ? " (firmware " + device.firmware + ")" : ""),
+          device.id,
+        );
+      s.audit(actor, "sync.apply.real", id, {
+        deviceId: device.id,
+        sent: ops.length - rejected.length,
+        rejected: rejected.length,
+        verified,
+        unverified,
+        manual,
+      });
+    });
+  } catch (error) {
+    if (required(s, "sync_jobs", id).status === "applying")
+      s.run(
+        "UPDATE sync_jobs SET status='failed',error=? WHERE id=?",
+        "Applicazione interrotta; controllare la diagnostica e riprovare",
+        id,
+      );
+    throw error;
+  } finally {
+    applying.delete(device.id);
+  }
+  return jobView(s, id);
+}
+export type ReadCredential = {
+  remoteId: string;
+  name: string;
+  kind: "rfid" | "pin";
+  value: string | null;
+};
+// Every card and PIN the device exposes: card_info/password_info windows, or the userlist
+// CSV when those are empty (i60K 2.12.55). Read-only; used by import and write verification.
+export async function readDeviceCredentials(
+  secrets: Secrets,
+  reader: DeviceReader,
+): Promise<{ items: ReadCredential[]; summary: Row }> {
+  const cards = await readAllPages((page) =>
+    reader("cardsRead", page).then((r) =>
+      parsed("card_info", r.body, () => parseCredentialsPage(r.body, "rfid")),
+    ),
+  );
+  const pins = await readAllPages((page) =>
+    reader("pinsRead", page).then((r) =>
+      parsed("password_info", r.body, () =>
+        parseCredentialsPage(r.body, "pin"),
+      ),
+    ),
+  );
+  const seen = new Set<string>();
+  let skipped = 0;
+  const items: ReadCredential[] = [];
+  let userlist: Row | undefined;
+  if (!cards.items.length && !pins.items.length) {
+    // This firmware keeps its credentials in the CSV export, not in card_info/password_info.
+    const csv = await reader("userlistRead", 1);
+    const rows = parsed("userlist", csv.body, () => parseUserlist(csv.body));
+    let disabled = 0,
+      empty = 0,
+      limited = 0;
+    for (const r of rows) {
+      if (r.status.toLowerCase() === "disable") {
+        disabled++;
+        continue;
+      }
+      if (!r.card && !r.pin) {
+        empty++;
+        continue;
+      }
+      // One person key per row (card first, else PIN), so card and PIN land on the same person.
+      const rowKey =
+        "row:" +
+        secrets
+          .fingerprint(r.card ? "rfid" : "pin", r.card || r.pin)
+          .slice(0, 32);
+      const name =
+        r.name || "Senza nome " + masked("rfid", r.card || r.pin).slice(-8);
+      if (r.status.toLowerCase() === "period" || r.times > 0) limited++;
+      for (const [kind, value] of [
+        ["rfid", r.card],
+        ["pin", r.pin],
+      ] as const)
+        if (value) {
+          const remoteId = rowKey + "#" + kind;
+          if (seen.has(remoteId)) skipped++;
+          else {
+            seen.add(remoteId);
+            items.push({ remoteId, name, kind, value });
+          }
+        }
+    }
+    userlist = { rows: rows.length, disabled, empty, limited };
+  }
+  for (const c of [...cards.items, ...pins.items]) {
+    // A PIN without refid has no stable remote identity: derive one from the value only.
+    // Card numbers are never exposed: the remote id is a keyed fingerprint, stable per key.
+    const remoteId =
+      c.kind === "rfid" && c.value
+        ? "card:" + secrets.fingerprint("rfid", c.value).slice(0, 32)
+        : (c.remoteId ??
+          (c.value
+            ? "pin-value:" + secrets.fingerprint("pin", c.value).slice(0, 32)
+            : null));
+    if (!remoteId || seen.has(remoteId)) {
+      skipped++;
+      continue;
+    }
+    seen.add(remoteId);
+    items.push({ remoteId, name: c.name, kind: c.kind, value: c.value });
+  }
+  const summary: Row = {
+    cards: userlist
+      ? items.filter((i) => i.kind === "rfid").length
+      : cards.items.length,
+    pins: userlist
+      ? items.filter((i) => i.kind === "pin").length
+      : pins.items.length,
+    skipped,
+    cardsComplete: cards.complete,
+    pinsComplete: pins.complete,
+    cardsStoppedBy: cards.stoppedBy,
+    pinsStoppedBy: pins.stoppedBy,
+    ...(userlist ? { userlist } : {}),
+  };
+  return { items, summary };
+}
 export async function stage(
   s: Store,
   secrets: Secrets,
@@ -358,96 +661,15 @@ export async function stage(
     items = remote(s, secrets, deviceId) as any;
   } else {
     if (!reader) fail("Lettura reale non disponibile", 409);
-    const cards = await readAllPages((page) =>
-      reader("cardsRead", page).then((r) =>
-        parsed("card_info", r.body, () => parseCredentialsPage(r.body, "rfid")),
-      ),
-    );
-    const pins = await readAllPages((page) =>
-      reader("pinsRead", page).then((r) =>
-        parsed("password_info", r.body, () =>
-          parseCredentialsPage(r.body, "pin"),
-        ),
-      ),
-    );
-    const seen = new Set<string>();
-    let skipped = 0;
-    items = [];
-    let userlist: Row | undefined;
-    if (!cards.items.length && !pins.items.length) {
-      // This firmware keeps its credentials in the CSV export, not in card_info/password_info.
-      const csv = await reader("userlistRead", 1);
-      const rows = parsed("userlist", csv.body, () => parseUserlist(csv.body));
-      let disabled = 0,
-        empty = 0,
-        limited = 0;
-      for (const r of rows) {
-        if (r.status.toLowerCase() === "disable") {
-          disabled++;
-          continue;
-        }
-        if (!r.card && !r.pin) {
-          empty++;
-          continue;
-        }
-        // One person key per row (card first, else PIN), so card and PIN land on the same person.
-        const rowKey =
-          "row:" +
-          secrets
-            .fingerprint(r.card ? "rfid" : "pin", r.card || r.pin)
-            .slice(0, 32);
-        const name =
-          r.name || "Senza nome " + masked("rfid", r.card || r.pin).slice(-8);
-        if (r.status.toLowerCase() === "period" || r.times > 0) limited++;
-        for (const [kind, value] of [
-          ["rfid", r.card],
-          ["pin", r.pin],
-        ] as const)
-          if (value) {
-            const remoteId = rowKey + "#" + kind;
-            if (seen.has(remoteId)) skipped++;
-            else {
-              seen.add(remoteId);
-              items.push({ remoteId, name, kind, value });
-            }
-          }
-      }
-      userlist = { rows: rows.length, disabled, empty, limited };
-    }
-    for (const c of [...cards.items, ...pins.items]) {
-      // A PIN without refid has no stable remote identity: derive one from the value only.
-      // Card numbers are never exposed: the remote id is a keyed fingerprint, stable per key.
-      const remoteId =
-        c.kind === "rfid" && c.value
-          ? "card:" + secrets.fingerprint("rfid", c.value).slice(0, 32)
-          : (c.remoteId ??
-            (c.value
-              ? "pin-value:" + secrets.fingerprint("pin", c.value).slice(0, 32)
-              : null));
-      if (!remoteId || seen.has(remoteId)) {
-        skipped++;
-        continue;
-      }
-      seen.add(remoteId);
-      items.push({ remoteId, name: c.name, kind: c.kind, value: c.value });
-    }
-    summary = {
-      cards: userlist
-        ? items.filter((i) => i.kind === "rfid").length
-        : cards.items.length,
-      pins: userlist
-        ? items.filter((i) => i.kind === "pin").length
-        : pins.items.length,
-      skipped,
-      cardsComplete: cards.complete,
-      pinsComplete: pins.complete,
-      cardsStoppedBy: cards.stoppedBy,
-      pinsStoppedBy: pins.stoppedBy,
-      ...(userlist ? { userlist } : {}),
-    };
+    ({ items, summary } = await readDeviceCredentials(secrets, reader));
   }
   const batchId = randomUUID();
   s.transaction(() => {
+    // Only the newest read of a device can be reconciled: older pending batches are stale.
+    s.run(
+      "UPDATE staging_batches SET status='superseded' WHERE device_id=? AND status='pending'",
+      deviceId,
+    );
     s.run(
       "INSERT INTO staging_batches VALUES(?,?,?,?)",
       batchId,
@@ -524,8 +746,16 @@ export function reconcile(
       ...batchView(s, batchId),
       result: { people: 0, credentials: 0, skipped: 0 },
     };
+  if (b.status === "superseded")
+    fail(
+      "Importazione superata da una lettura più recente dello stesso dispositivo: riconciliare quella",
+      409,
+    );
   const deviceMode = required(s, "devices", b.device_id).mode;
   const result = { people: 0, credentials: 0, skipped: 0 };
+  // People created by this reconciliation, by name: a card and a PIN (or two cards) of the
+  // same new person become one person instead of failing on the second item.
+  const createdByName = new Map<string, string>();
   s.transaction(() => {
     for (const i of s.all(
       "SELECT * FROM staging_items WHERE batch_id=?",
@@ -563,7 +793,11 @@ export function reconcile(
           "voce già riconciliata con un'altra persona: selezionare quella o saltare la voce",
           409,
         );
-      let personId = imported?.person_id ?? credential?.person_id ?? requested;
+      let personId =
+        imported?.person_id ??
+        credential?.person_id ??
+        requested ??
+        createdByName.get(i.name);
       if (!personId) {
         if (s.get("SELECT id FROM people WHERE name=?", i.name))
           fail(
@@ -571,6 +805,7 @@ export function reconcile(
             409,
           );
         personId = randomUUID();
+        createdByName.set(i.name, personId);
         result.people++;
         s.run(
           "INSERT INTO people VALUES(?,?,?,?,?,?)",
